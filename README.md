@@ -205,4 +205,4 @@ PRX-SD built-in rules (`yara/builtin/`) are licensed under MIT.
 ## Links
 
 - [PRX-SD Engine](https://github.com/openprx/prx-sd) — The antivirus engine
-- [OpenPRX](https://openprx.dev) — Project homepage
+- [Sylvode](https://sylvode.org) — Project homepage
