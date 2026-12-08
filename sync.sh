@@ -84,6 +84,7 @@ fi
 [[ -f "$CONF" ]] && source "$CONF"
 DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
 GIT_DEPTH=${GIT_DEPTH:-1}
+YARA_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._+-]*\.yara?$'
 SHRINK_MIN_PERCENT=${SHRINK_MIN_PERCENT:-50}
 YARA_MAX_FILE_BYTES=${YARA_MAX_FILE_BYTES:-4194304}
 YARA_MAX_SOURCE_BYTES=${YARA_MAX_SOURCE_BYTES:-67108864}
@@ -293,8 +294,10 @@ yara_source_fail() {
 #   - only regular files are taken; a rule-named symlink or special file, or a SUBDIR
 #     that is a symlink or resolves outside the clone, refuses the whole source;
 #   - each rule file's directory must resolve inside the clone;
-#   - two different files with the same name refuse the source (identical copies are
-#     taken once); files over YARA_MAX_FILE_BYTES, a source over YARA_MAX_SOURCE_BYTES,
+#   - every rule file name must match YARA_NAME_RE (no newline, ':', '?', backslash and
+#     so on, so it can be created on every client platform), or the source is refused;
+#   - two different files with the same name, or names that differ only in case, refuse
+#     the source (identical copies are taken once); files over YARA_MAX_FILE_BYTES, a source over YARA_MAX_SOURCE_BYTES,
 #     fewer than YARA_MIN files, or a shrink below SHRINK_MIN_PERCENT refuse it;
 #   - the files are copied into a staging directory next to TARGET, and TARGET is
 #     replaced as a whole with renames, so rules deleted upstream disappear and a
@@ -308,7 +311,7 @@ sync_git_repo() {
     tmp_dir="$(mktemp -d "$WORK/clone.XXXXXX")"
     err_file="$tmp_dir/git.err"
 
-    if ! GIT_TERMINAL_PROMPT=0 git clone --depth "$GIT_DEPTH" --single-branch -q "$url" "$tmp_dir/repo" 2>"$err_file"; then
+    if ! GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 git clone --depth "$GIT_DEPTH" --single-branch -q "$url" "$tmp_dir/repo" 2>"$err_file"; then
         yara_source_fail "$name" "git clone failed: $(head -c 200 "$err_file" | tr -c '[:print:]' ' ')" "$tmp_dir"
         return 0
     fi
@@ -338,10 +341,19 @@ sync_git_repo() {
         yara_source_fail "$name" "$big rule files are larger than $YARA_MAX_FILE_BYTES bytes" "$tmp_dir"
         return 0
     fi
-    local list="$tmp_dir/files"
+    local list="$tmp_dir/files" seen="$tmp_dir/seen-names"
+    : > "$seen"; : > "$seen.exact"
     if ! find "$src_real" -type f \( -name '*.yar' -o -name '*.yara' \) -print0 > "$list.unsorted" \
         || ! sort -z "$list.unsorted" > "$list"; then
         yara_source_fail "$name" "could not list the rule files" "$tmp_dir"
+        return 0
+    fi
+
+    # Bound the disk use of the staging copy before it is made.
+    local pre
+    pre=$(xargs -0 cat -- < "$list" | wc -c | tr -d ' ')
+    if [[ "$pre" -gt "$YARA_MAX_SOURCE_BYTES" ]]; then
+        yara_source_fail "$name" "rule files total $pre bytes, more than $YARA_MAX_SOURCE_BYTES" "$tmp_dir"
         return 0
     fi
 
@@ -352,7 +364,7 @@ sync_git_repo() {
     PENDING_STAGE="$stage"
     chmod 755 "$stage"
 
-    local f dir base last_dir="" dir_real="" count=0 bad=""
+    local f dir base lower last_dir="" dir_real="" count=0 bad=""
     while IFS= read -r -d '' f; do
         dir="${f%/*}"
         if [[ "$dir" != "$last_dir" ]]; then
@@ -371,6 +383,15 @@ sync_git_repo() {
             break
         fi
         base="${f##*/}"
+        if [[ ! "$base" =~ $YARA_NAME_RE ]]; then
+            bad="a rule file has a name outside the allowed set"
+            break
+        fi
+        lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+        if grep -qxF -- "$lower" "$seen" && ! grep -qxF -- "$base" "$seen.exact"; then
+            bad="two rule file names differ only in case"
+            break
+        fi
         if [[ -e "$stage/$base" || -L "$stage/$base" ]]; then
             if cmp -s -- "$f" "$stage/$base"; then
                 continue
@@ -382,6 +403,8 @@ sync_git_repo() {
             bad="copying a rule file failed"
             break
         fi
+        printf '%s\n' "$lower" >> "$seen"
+        printf '%s\n' "$base" >> "$seen.exact"
         count=$((count + 1))
     done < "$list"
     if [[ -n "$bad" ]]; then

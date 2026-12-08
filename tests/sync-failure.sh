@@ -118,6 +118,7 @@ run_sync() {
     echo $? > "$d/rc"
 }
 
+not() { ! "$@"; }
 rc_is() { [[ "$(cat "$SCRATCH/$1/rc")" == "$2" ]]; }
 rc_is_abort() { local rc; rc="$(cat "$SCRATCH/$1/rc")"; [[ "$rc" != 0 && "$rc" != 3 ]]; }
 same_file() { cmp -s "$1" "$2"; }
@@ -342,6 +343,23 @@ yara_case yaracollide "$(make_repo collide)" ICEWATER
 check "yara name collision: exits 3" rc_is yaracollide 3
 check "yara name collision: previous directory unchanged" same_tree "$SCRATCH/yaracollide/previous-yara" "$SCRATCH/yaracollide/yara"
 
+# File names: a newline, a Windows-invalid name, a leading dot or a space refuse the source.
+for spec in newline:$'x\ny.yar' colon:'a:b.yar' dot:'.hid.yar' space:'a b.yar'; do
+    k="${spec%%:*}"; fname="${spec#*:}"
+    r="$SCRATCH/repos/name$k"; mkdir -p "$r"
+    rule good > "$r/good.yar"; rule bad > "$r/$fname"
+    yara_case "yaraname$k" "$(make_repo "name$k")" ICEWATER
+    check "yara name ($k): exits 3" rc_is "yaraname$k" 3
+    check "yara name ($k): previous directory unchanged" same_tree "$SCRATCH/yaraname$k/previous-yara" "$SCRATCH/yaraname$k/yara"
+done
+
+# Names that differ only in case (in different folders, so a case-insensitive checkout keeps both).
+r="$SCRATCH/repos/casecol"; mkdir -p "$r/x" "$r/y"
+rule one > "$r/x/Same.yar"; rule two > "$r/y/same.yar"
+yara_case yaracase "$(make_repo casecol)" ICEWATER
+check "yara case-only collision: exits 3" rc_is yaracase 3
+check "yara case-only collision: previous directory unchanged" same_tree "$SCRATCH/yaracase/previous-yara" "$SCRATCH/yaracase/yara"
+
 # Size caps per file and per source.
 r="$SCRATCH/repos/big"; mkdir -p "$r"
 rule small > "$r/small.yar"
@@ -483,10 +501,17 @@ check "workflow: ABUSECH_AUTH_KEY only in the feeds step" same_step 'secrets.ABU
 step_has() { # step_has STEP_MARKER TEXT: TEXT occurs in the step that contains STEP_MARKER
     local n
     n="$(steps_with "$1" | tr -d ' ')"
-    [[ -n "$n" ]] && wf_steps | awk -F'\t' -v n="$n" '$1 == n' | grep -qF -- "$2"
+    [[ -n "$n" ]] && grep -qF -- "$2" < <(wf_steps | awk -F'\t' -v n="$n" '$1 == n')
 }
 no_secret_in_third_party() { ! step_has 'id: third_party' 'secrets.'; }
 check "workflow: third-party step has no secret" no_secret_in_third_party
+# Self-test: the same check must fail on a workflow whose third-party step holds a secret.
+WF_REAL="$WF"
+WF="$SCRATCH/wf-with-secret.yml"
+awk '{print} /id: third_party/{print "        env: { X: ${{ secrets.ABUSECH_AUTH_KEY }} }"}' "$WF_REAL" > "$WF"
+check "workflow self-test: a secret in the third-party step is detected" step_has 'id: third_party' 'secrets.'
+check "workflow self-test: no_secret_in_third_party rejects it" not no_secret_in_third_party
+WF="$WF_REAL"
 check "workflow: GITHUB_TOKEN referenced once" once_in_wf 'secrets.GITHUB_TOKEN'
 check "workflow: GITHUB_TOKEN only in the commit step" same_step 'secrets.GITHUB_TOKEN' 'name: Commit and push'
 check "workflow: commit step gated on decide" same_step "if: steps.decide.outputs.commit == 'true'" 'name: Commit and push'
