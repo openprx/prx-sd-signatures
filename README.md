@@ -117,10 +117,20 @@ Format: `<hex_hash> <malware_name>` (one per line). Lines starting with `#` are 
 ./sync.sh --category yara
 ./sync.sh --category clamav
 ./sync.sh --category ioc
+./sync.sh --category yara,clamav   # several at once
 
 # Show statistics
 ./sync.sh --stats
+
+# Tests (local loopback server and local git repositories, no network)
+tests/sync-failure.sh
 ```
+
+Every feed is validated before it replaces anything, and a failed feed keeps its
+previous data. Exit status: `0` every enabled feed updated; `3` the run finished but
+some feeds failed; `2` usage error; anything else means the run aborted and its result
+must not be committed. The abuse.ch exports need `ABUSECH_AUTH_KEY` in the
+environment.
 
 ## Configuration
 
@@ -136,7 +146,11 @@ CLAMAV_ENABLED=true
 
 ## Automated Updates
 
-GitHub Actions runs `sync.sh` every 6 hours to keep signatures up to date.
+GitHub Actions runs `sync.sh` every 6 hours to keep signatures up to date. The
+cloned YARA repositories and ClamAV are synced in a step without any secret; only the
+abuse.ch and IOC step gets `ABUSECH_AUTH_KEY`, and only the commit step gets push
+credentials. The result is committed when every step finished (exit `0` or `3`); the
+job ends red when any feed failed. `ci/sync-step.sh` holds the step logic.
 
 Manual trigger: **Actions** tab > **Sync Signatures** > **Run workflow**.
 

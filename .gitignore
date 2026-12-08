@@ -1,5 +1,8 @@
-# Temporary sync files
+# Temporary sync files (sync.sh writes *.new next to a file before renaming it, and
+# stages YARA sources in yara/.sync-new.* and yara/.sync-old.*)
 *.tmp
+*.new
+yara/.sync-*
 *.bak
 *.swp
 

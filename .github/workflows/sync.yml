@@ -10,6 +10,11 @@ on:
         description: 'Category to sync (all, hashes, yara, clamav, ioc)'
         required: false
         default: 'all'
+      allow_shrink:
+        description: 'Accept lists or YARA sources that shrink below SHRINK_MIN_PERCENT of the published data'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,50 +25,82 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
+      # No token is stored in .git/config; only the commit step gets push credentials.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Install dependencies
         run: sudo apt-get install -y curl git
 
-      # The Auth-Key is passed to this step only. sync.sh never prints it and hands it
-      # to curl on stdin. The step does not stop the job: feeds that validated are still
-      # committed, and the job is failed after the push (last step).
-      - name: Run sync
-        id: sync
-        continue-on-error: true
+      # Third-party content (cloned YARA repositories, ClamAV) is handled in a step that
+      # has no secret in its environment. sync.sh refuses yara/clamav in GitHub Actions
+      # when ABUSECH_AUTH_KEY is set. The step records sync.sh's exit status (0 all fine,
+      # 3 finished with failed feeds, anything else aborted) and never stops the job.
+      - name: Sync YARA and ClamAV (no secrets)
+        id: third_party
+        env:
+          SYNC_CATEGORY: ${{ github.event.inputs.category || 'all' }}
+          SYNC_ALLOW_SHRINK: ${{ github.event.inputs.allow_shrink == 'true' && '1' || '' }}
+        run: bash ci/sync-step.sh run third-party
+
+      # The Auth-Key is passed to this step only. sync.sh never prints it, removes it from
+      # its environment at start-up and hands it to curl on stdin.
+      - name: Sync abuse.ch hashes and IOC lists
+        id: feeds
         env:
           ABUSECH_AUTH_KEY: ${{ secrets.ABUSECH_AUTH_KEY }}
           SYNC_CATEGORY: ${{ github.event.inputs.category || 'all' }}
-        run: |
-          chmod +x sync.sh
-          ./sync.sh --category "$SYNC_CATEGORY"
+          SYNC_ALLOW_SHRINK: ${{ github.event.inputs.allow_shrink == 'true' && '1' || '' }}
+        run: bash ci/sync-step.sh run feeds
+
+      # commit=true only when every sync step finished (exit 0 or 3, or skipped);
+      # failed=true when any step did not end with 0.
+      - name: Decide
+        id: decide
+        env:
+          RC_THIRD_PARTY: ${{ steps.third_party.outputs.rc }}
+          RC_FEEDS: ${{ steps.feeds.outputs.rc }}
+        run: bash ci/sync-step.sh decide "$RC_THIRD_PARTY" "$RC_FEEDS"
 
       - name: Show stats
-        run: ./sync.sh --stats
+        run: bash sync.sh --stats
 
       - name: Commit and push
+        if: steps.decide.outputs.commit == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "PRX-SD Bot"
           git config user.email "info@sylvode.org"
-          git add -A
+          git add -A -- hashes yara ioc
           # Only commit if there are changes
           if git diff --staged --quiet; then
             echo "No changes to commit"
-          else
-            DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
-            HASH_COUNT=$(cat hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || echo 0)
-            YARA_COUNT=$(find yara -name "*.yar" -o -name "*.yara" 2>/dev/null | wc -l)
-            git commit -m "sync: update signatures ($DATE)
-
-            SHA-256 hashes: $HASH_COUNT
-            YARA files: $YARA_COUNT"
-            git push
+            exit 0
           fi
+          DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
+          HASH_COUNT=$(cat hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || echo 0)
+          YARA_COUNT=$(find yara -type f \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
+          git commit -m "sync: update signatures ($DATE)
 
-      - name: Fail when a feed failed
-        if: steps.sync.outcome == 'failure'
+          SHA-256 hashes: $HASH_COUNT
+          YARA files: $YARA_COUNT"
+          # Push credentials exist only in this process's environment (not in argv,
+          # not in .git/config).
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Fail when a feed failed or a sync step aborted
+        if: steps.decide.outputs.failed == 'true'
+        env:
+          RC_THIRD_PARTY: ${{ steps.third_party.outputs.rc }}
+          RC_FEEDS: ${{ steps.feeds.outputs.rc }}
         run: |
-          echo "::error::sync.sh reported failed feeds (previous data kept for those); see the Run sync step"
+          echo "::error::A sync step did not finish cleanly (third-party rc=$RC_THIRD_PARTY, feeds rc=$RC_FEEDS); failed feeds kept their previous data, an aborted step committed nothing"
           exit 1

@@ -1,17 +1,34 @@
 #!/usr/bin/env bash
 #
-# Test for sync.sh feed repair: runs the hash category against a local server.
-# Uses a scratch copy of the repository files, never the real data. Inert text only.
+# Tests for sync.sh and ci/sync-step.sh. Every feed is served by a local loopback
+# server (tests/feed_server.py) and every YARA repository is a local git repository
+# reached over file://. Each case runs on a scratch copy of the scripts, never on the
+# real data. Inert text only: no sample, no real feed, no real key.
 #
 set -uo pipefail
+export LC_ALL=C
+# Nothing from the caller's environment may reach the runs (in particular no real key).
+unset ABUSECH_AUTH_KEY GITHUB_ACTIONS SYNC_ALLOW_SHRINK GITHUB_OUTPUT
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/sync-test.XXXXXX")"
+SCRATCH="$(cd -P "$SCRATCH" && pwd -P)"
 PORT="${SYNC_TEST_PORT:-18765}"
+BASE="http://127.0.0.1:$PORT"
+FAKE_KEY="TESTKEYdoNOTecho.123"
+MARKER="MARKER-outside-file-must-not-be-copied"
+HITS="$SCRATCH/hits.log"
+SHIM="$SCRATCH/shim"
+ENVDUMP="$SCRATCH/envdump"
+WF="$ROOT/.github/workflows/sync.yml"
 SERVER_PID=""
 FAILS=0
+
 cleanup() {
-    [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null
+    if [[ -n "$SERVER_PID" ]]; then
+        kill "$SERVER_PID" 2>/dev/null
+        wait "$SERVER_PID" 2>/dev/null
+    fi
     rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -21,68 +38,463 @@ check() { # check DESC COMMAND...
     if "$@"; then echo "PASS  $desc"; else echo "FAIL  $desc"; FAILS=$((FAILS + 1)); fi
 }
 
-python3 -I "$ROOT/tests/feed_server.py" "$PORT" &
+# Git for the test repositories and for the clones sync.sh makes: no user or system
+# configuration (no signing, no hooks), fixed identity.
+: > "$SCRATCH/gitconfig"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$SCRATCH/gitconfig"
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
+
+# Shims in front of PATH for every sync.sh run: they record the environment that git and
+# curl inherit, then run the real tool. The key must never be in that environment.
+mkdir -p "$SHIM" "$ENVDUMP"
+for tool in git curl; do
+    real="$(command -v "$tool")"
+    cat > "$SHIM/$tool" <<SH
+#!/bin/sh
+env > "$ENVDUMP/$tool.\$\$"
+exec "$real" "\$@"
+SH
+    chmod +x "$SHIM/$tool"
+done
+
+: > "$HITS"
+python3 -I "$ROOT/tests/feed_server.py" "$PORT" "$FAKE_KEY" "$HITS" &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
-    curl -s -o /dev/null "http://127.0.0.1:$PORT/good" && break
+    curl -s -o /dev/null "$BASE/good" && break
     sleep 0.1
 done
 
-BASE="http://127.0.0.1:$PORT"
-FAKE_KEY="TESTKEYdoNOTecho.123"
+# ─── Case helpers ───────────────────────────────────────
 
-# run_case NAME URL: fresh scratch copy, previous file present, run hashes only
-# against URL for MalwareBazaar (the other hash feeds are disabled).
-run_case() {
-    local case_dir="$SCRATCH/$1" url="$2"
-    mkdir -p "$case_dir/lib" "$case_dir/hashes/sha256" "$case_dir/hashes/md5" "$case_dir/yara" "$case_dir/ioc"
-    cp "$ROOT/sync.sh" "$case_dir/"
-    cp "$ROOT/lib/feed.sh" "$case_dir/lib/"
-    cat > "$case_dir/sync.conf" <<CONF
-MALWAREBAZAAR_ENABLED=true
-MALWAREBAZAAR_URL="$url"
-MALWAREBAZAAR_MIN=100
+# new_case NAME: scratch copy of the scripts with every source disabled.
+new_case() {
+    local d="$SCRATCH/$1"
+    mkdir -p "$d/lib" "$d/ci" "$d/hashes/sha256" "$d/hashes/md5" "$d/yara" "$d/ioc"
+    cp "$ROOT/sync.sh" "$d/"
+    cp "$ROOT/lib/feed.sh" "$d/lib/"
+    cp "$ROOT/ci/sync-step.sh" "$d/ci/"
+    cat > "$d/sync.conf" <<'CONF'
+MALWAREBAZAAR_ENABLED=false
 URLHAUS_ENABLED=false
 FEODO_ENABLED=false
 THREATFOX_ENABLED=false
 VIRUSSHARE_ENABLED=false
+ICEWATER_ENABLED=false
+SIGNATURE_BASE_ENABLED=false
+YARA_RULES_ENABLED=false
+ELASTIC_ENABLED=false
+GCTI_ENABLED=false
+REVERSINGLABS_ENABLED=false
+ESET_ENABLED=false
+INQUEST_ENABLED=false
+CLAMAV_ENABLED=false
+IPSUM_ENABLED=false
+FIREHOL_ENABLED=false
+ET_COMPROMISED_ENABLED=false
+SANS_ENABLED=false
+URLHAUS_URLS_ENABLED=false
 DOWNLOAD_TIMEOUT=10
+SHRINK_MIN_PERCENT=50
 CONF
-    printf '# Source: previous\n%064x PreviousEntry\n' 1 > "$case_dir/hashes/sha256/malwarebazaar.txt"
-    cp "$case_dir/hashes/sha256/malwarebazaar.txt" "$case_dir/previous.txt"
-    SYNC_ALLOW_LOOPBACK_HTTP=1 ABUSECH_AUTH_KEY="$FAKE_KEY" \
-        bash "$case_dir/sync.sh" --category hashes > "$case_dir/out.log" 2>&1
-    echo $? > "$case_dir/rc"
 }
 
-same_as_previous() { cmp -s "$SCRATCH/$1/hashes/sha256/malwarebazaar.txt" "$SCRATCH/$1/previous.txt"; }
-rc_nonzero() { [[ "$(cat "$SCRATCH/$1/rc")" -ne 0 ]]; }
-rc_zero() { [[ "$(cat "$SCRATCH/$1/rc")" -eq 0 ]]; }
+# conf NAME LINE...: appends configuration lines.
+conf() {
+    local d="$SCRATCH/$1"; shift
+    printf '%s\n' "$@" >> "$d/sync.conf"
+}
 
-for c in gone:/gone gone200:/gone200 html:/html short:/short notfound:/missing; do
+# run_sync NAME [VAR=VALUE...] -- ARGS...: runs sync.sh with the fake key and the shims;
+# the exit status goes to NAME/rc and the output to NAME/out.log.
+run_sync() {
+    local d="$SCRATCH/$1"; shift
+    local -a extra=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do extra+=("$1"); shift; done
+    [[ $# -gt 0 ]] && shift
+    env -u GITHUB_ACTIONS -u SYNC_ALLOW_SHRINK PATH="$SHIM:$PATH" SYNC_ALLOW_LOOPBACK_HTTP=1 \
+        ABUSECH_AUTH_KEY="$FAKE_KEY" "${extra[@]}" bash "$d/sync.sh" "$@" > "$d/out.log" 2>&1
+    echo $? > "$d/rc"
+}
+
+rc_is() { [[ "$(cat "$SCRATCH/$1/rc")" == "$2" ]]; }
+rc_is_abort() { local rc; rc="$(cat "$SCRATCH/$1/rc")"; [[ "$rc" != 0 && "$rc" != 3 ]]; }
+same_file() { cmp -s "$1" "$2"; }
+differs() { ! cmp -s "$1" "$2"; }
+same_tree() { diff -r "$1" "$2" > /dev/null; }
+lines_are() { [[ "$(grep -vc '^#' "$1")" -eq "$2" ]]; }
+all_lines_match() { [[ "$(grep -v '^#' "$1" | grep -cvE "$2")" -eq 0 ]]; }
+has_line() { grep -qxF -- "$2" "$1"; }
+lacks_line() { ! grep -qxF -- "$2" "$1"; }
+not_contacted() { ! grep -qxF -- "$1" "$HITS"; }
+no_symlinks() { [[ -z "$(find "$1" -type l)" ]]; }
+tree_lacks_text() { ! grep -rqF -- "$2" "$1"; }
+listing_is() { [[ "$(cd "$1" && find . -mindepth 1 | sort | tr '\n' ' ')" == "$2" ]]; }
+no_leftovers() { [[ -z "$(find "$1" \( -name '*.new' -o -name '.sync-*' -o -name '*.tmp' \))" ]]; }
+
+SHA_RE='^[0-9a-f]{64} [A-Za-z0-9._-]+$'
+IP_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(3[0-2]|[12][0-9]|[89]))?$'
+
+# ─── Hash feeds (MalwareBazaar path) ─────────────────────
+
+# hash_case NAME PATH [VAR=VALUE...]: previous file with one entry, MalwareBazaar from PATH.
+hash_case() {
+    local name="$1" path="$2"; shift 2
+    local d="$SCRATCH/$name"
+    new_case "$name"
+    conf "$name" MALWAREBAZAAR_ENABLED=true "MALWAREBAZAAR_URL=\"$BASE$path\"" MALWAREBAZAAR_MIN=100
+    printf '# Source: previous\n%064x PreviousEntry\n' 1 > "$d/hashes/sha256/malwarebazaar.txt"
+    cp "$d/hashes/sha256/malwarebazaar.txt" "$d/previous.txt"
+    run_sync "$name" "$@" -- --category hashes
+}
+mb() { echo "$SCRATCH/$1/hashes/sha256/malwarebazaar.txt"; }
+
+for c in gone:/gone gone200:/gone200 html:/html short:/short notfound:/missing \
+    badline:/badline upper:/upper nul:/nul; do
     name="${c%%:*}"; path="${c#*:}"
-    run_case "$name" "$BASE$path"
-    check "$name: exits non-zero" rc_nonzero "$name"
-    check "$name: previous file byte-identical" same_as_previous "$name"
+    hash_case "$name" "$path"
+    check "$name: exits 3 (finished, feed failed)" rc_is "$name" 3
+    check "$name: previous file byte-identical" same_file "$(mb "$name")" "$SCRATCH/$name/previous.txt"
 done
 
-run_case good "$BASE/good"
-check "good: exits zero" rc_zero good
-check "good: file replaced" bash -c '! cmp -s "$1" "$2"' _ "$SCRATCH/good/hashes/sha256/malwarebazaar.txt" "$SCRATCH/good/previous.txt"
-check "good: only valid lines written" bash -c \
-    '[[ $(grep -v "^#" "$1" | grep -cvE "^[0-9a-f]{64} [A-Za-z0-9._-]+$") -eq 0 ]]' _ "$SCRATCH/good/hashes/sha256/malwarebazaar.txt"
-check "good: 200 entries" bash -c '[[ $(grep -vc "^#" "$1") -eq 200 ]]' _ "$SCRATCH/good/hashes/sha256/malwarebazaar.txt"
-check "no leftover temp files" bash -c '[[ -z $(find "$1" -name "*.new" -o -name "*.tmp") ]]' _ "$SCRATCH"
-check "auth key never printed" bash -c '! grep -rqF "$1" "$2"' _ "$FAKE_KEY" "$SCRATCH"
-check "no error text in data files" bash -c \
-    '! grep -rli -E "410 gone|auth-key|<html" "$1"/*/hashes' _ "$SCRATCH"
+hash_case good /good
+check "good: exits 0" rc_is good 0
+check "good: file replaced" differs "$(mb good)" "$SCRATCH/good/previous.txt"
+check "good: only valid lines written" all_lines_match "$(mb good)" "$SHA_RE"
+check "good: 200 entries" lines_are "$(mb good)" 200
 
-# Missing key must fail closed for authenticated feeds.
-nk="$SCRATCH/nokey"; mkdir -p "$nk"; cp -R "$SCRATCH/good/." "$nk/"
-cp "$SCRATCH/good/previous.txt" "$nk/hashes/sha256/malwarebazaar.txt"
-env -u ABUSECH_AUTH_KEY SYNC_ALLOW_LOOPBACK_HTTP=1 bash "$nk/sync.sh" --category hashes > "$nk/out.log" 2>&1
-check "missing key: exits non-zero" test $? -ne 0
-check "missing key: previous file byte-identical" cmp -s "$nk/hashes/sha256/malwarebazaar.txt" "$SCRATCH/good/previous.txt"
+hash_case authgood /auth/sha256
+check "auth: Auth-Key header sent (server answers only with the key)" rc_is authgood 0
+check "auth: 200 entries" lines_are "$(mb authgood)" 200
+
+hash_case wrongkey /auth/sha256 ABUSECH_AUTH_KEY=WRONGkey
+check "wrong key: exits 3" rc_is wrongkey 3
+check "wrong key: previous file byte-identical" same_file "$(mb wrongkey)" "$SCRATCH/wrongkey/previous.txt"
+
+hash_case nokey /auth/sha256 ABUSECH_AUTH_KEY=
+check "missing key: exits 3" rc_is nokey 3
+check "missing key: previous file byte-identical" same_file "$(mb nokey)" "$SCRATCH/nokey/previous.txt"
+
+hash_case redirect /auth/redirect
+check "redirect: exits 3" rc_is redirect 3
+check "redirect: previous file byte-identical" same_file "$(mb redirect)" "$SCRATCH/redirect/previous.txt"
+check "redirect: target of a redirect on an authenticated request never contacted" not_contacted /redirect-target
+
+# Shrink guard: previous file has 500 entries, the feed 200 (40 %, below 50 %).
+for name in shrink shrinkok; do
+    new_case "$name"
+    conf "$name" MALWAREBAZAAR_ENABLED=true "MALWAREBAZAAR_URL=\"$BASE/good\"" MALWAREBAZAAR_MIN=100
+    { echo "# Source: previous"; for i in $(seq 1001 1500); do printf '%064x Prev\n' "$i"; done; } \
+        > "$(mb "$name")"
+    cp "$(mb "$name")" "$SCRATCH/$name/previous.txt"
+done
+run_sync shrink -- --category hashes
+run_sync shrinkok SYNC_ALLOW_SHRINK=1 -- --category hashes
+check "shrink: exits 3" rc_is shrink 3
+check "shrink: previous file byte-identical" same_file "$(mb shrink)" "$SCRATCH/shrink/previous.txt"
+check "shrink override: exits 0" rc_is shrinkok 0
+check "shrink override: 200 entries" lines_are "$(mb shrinkok)" 200
+
+# ─── IOC lists ───────────────────────────────────────────
+
+# ioc_case NAME LINE...: previous lists with one entry each, extra configuration lines.
+ioc_case() {
+    local name="$1"; shift
+    local d="$SCRATCH/$name"
+    new_case "$name"
+    conf "$name" "$@"
+    echo "1.1.1.1" > "$d/ioc/ip-blocklist.txt"
+    echo "previous.example.org" > "$d/ioc/domain-blocklist.txt"
+    echo "http://previous.example.org/x" > "$d/ioc/url-blocklist.txt"
+    mkdir -p "$d/previous"
+    cp "$d/ioc/"*.txt "$d/previous/"
+}
+ipl() { echo "$SCRATCH/$1/ioc/ip-blocklist.txt"; }
+
+ioc_case iocgood IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20 \
+    FIREHOL_ENABLED=true "FIREHOL_URL=\"$BASE/ip/netset\"" FIREHOL_MIN=10 \
+    SANS_ENABLED=true "SANS_URL=\"$BASE/domains\"" SANS_MIN=5 \
+    URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/auth/urls\"" URLHAUS_URLS_MIN=50
+run_sync iocgood -- --category ioc
+check "ioc good: exits 0" rc_is iocgood 0
+check "ioc good: IP list rebuilt with 42 public entries" lines_are "$(ipl iocgood)" 42
+check "ioc good: every IP line matches the strict IPv4/CIDR pattern" all_lines_match "$(ipl iocgood)" "$IP_RE"
+check "ioc good: public CIDR kept" has_line "$(ipl iocgood)" 8.8.8.0/24
+check "ioc good: public address kept" has_line "$(ipl iocgood)" 45.33.1.7
+for e in 10.1.2.3 192.168.1.1 127.0.0.1 0.0.0.0/8 0.0.0.0/0 224.0.0.0/3 172.0.0.0/8 100.64.0.0/10 169.254.0.0/16; do
+    check "ioc good: reserved or private entry $e dropped" lacks_line "$(ipl iocgood)" "$e"
+done
+check "ioc good: domain list rebuilt (20)" lines_are "$SCRATCH/iocgood/ioc/domain-blocklist.txt" 20
+check "ioc good: URL list rebuilt with the Auth-Key (60)" lines_are "$SCRATCH/iocgood/ioc/url-blocklist.txt" 60
+
+# One valid and one invalid source for the same aggregate: the aggregate is not rebuilt.
+ioc_case iocmixed IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20 \
+    FIREHOL_ENABLED=true "FIREHOL_URL=\"$BASE/ip/bad-octet\"" FIREHOL_MIN=10
+run_sync iocmixed -- --category ioc
+check "ioc valid+invalid source: exits 3" rc_is iocmixed 3
+check "ioc valid+invalid source: IP list byte-identical" same_file "$(ipl iocmixed)" "$SCRATCH/iocmixed/previous/ip-blocklist.txt"
+
+ioc_case iocwide FIREHOL_ENABLED=true "FIREHOL_URL=\"$BASE/ip/wide-prefix\"" FIREHOL_MIN=10
+run_sync iocwide -- --category ioc
+check "ioc prefix shorter than /8: exits 3" rc_is iocwide 3
+check "ioc prefix shorter than /8: IP list byte-identical" same_file "$(ipl iocwide)" "$SCRATCH/iocwide/previous/ip-blocklist.txt"
+
+ioc_case iocwrongkey URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/auth/urls\"" URLHAUS_URLS_MIN=50
+run_sync iocwrongkey ABUSECH_AUTH_KEY=WRONGkey -- --category ioc
+check "ioc wrong key: exits 3" rc_is iocwrongkey 3
+check "ioc wrong key: URL list byte-identical" same_file "$SCRATCH/iocwrongkey/ioc/url-blocklist.txt" "$SCRATCH/iocwrongkey/previous/url-blocklist.txt"
+
+ioc_case iocshrink IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20 \
+    FIREHOL_ENABLED=true "FIREHOL_URL=\"$BASE/ip/netset\"" FIREHOL_MIN=10
+for i in $(seq 1 200); do echo "62.1.0.$i"; done > "$(ipl iocshrink)"
+cp "$(ipl iocshrink)" "$SCRATCH/iocshrink/previous/ip-blocklist.txt"
+run_sync iocshrink -- --category ioc
+check "ioc shrink (42 of 200): exits 3" rc_is iocshrink 3
+check "ioc shrink: IP list byte-identical" same_file "$(ipl iocshrink)" "$SCRATCH/iocshrink/previous/ip-blocklist.txt"
+
+ioc_case iocnone
+run_sync iocnone -- --category ioc
+check "ioc with every source disabled: exits 0 (aggregates skipped)" rc_is iocnone 0
+check "ioc with every source disabled: lists untouched" same_tree "$SCRATCH/iocnone/previous" "$SCRATCH/iocnone/ioc"
+
+# ─── YARA repositories ───────────────────────────────────
+
+rule() { printf 'rule %s { condition: false }\n' "$1"; }
+
+# make_repo NAME: commits the directory $SCRATCH/repos/NAME (filled by the caller)
+# and prints its file:// URL.
+make_repo() {
+    local r="$SCRATCH/repos/$1"
+    git -C "$r" init -q
+    git -C "$r" add -A
+    git -C "$r" commit -q -m init
+    echo "file://$r"
+}
+
+# yara_case NAME URL [PREFIX] [VAR=VALUE...]: previous yara/<dir> with stale.yar and
+# keep.yar, then a yara run for one source. PREFIX defaults to ICEWATER (yara/icewater);
+# SIGNATURE_BASE uses the "yara" subdirectory of the clone (yara/signature-base).
+yara_dir() { case "$1" in SIGNATURE_BASE) echo signature-base ;; *) echo icewater ;; esac; }
+yara_case() {
+    local name="$1" url="$2" prefix="${3:-ICEWATER}"; shift 3
+    local d="$SCRATCH/$name" dir
+    dir="$(yara_dir "$prefix")"
+    new_case "$name"
+    conf "$name" "${prefix}_ENABLED=true" "${prefix}_REPO=\"$url\""
+    mkdir -p "$d/yara/$dir"
+    rule stale > "$d/yara/$dir/stale.yar"
+    rule keep > "$d/yara/$dir/keep.yar"
+    cp -R "$d/yara" "$d/previous-yara"
+    run_sync "$name" "$@" -- --category yara
+}
+
+mkdir -p "$SCRATCH/outside"
+echo "$MARKER" > "$SCRATCH/outside/marker.txt"
+printf '// %s\nrule outside { condition: false }\n' "$MARKER" > "$SCRATCH/outside/outside.yar"
+
+# Good repository: nested folders, an identical duplicate, non-rule files.
+r="$SCRATCH/repos/good"; mkdir -p "$r/rules/sub/dup"
+rule a > "$r/rules/a.yar"; rule b > "$r/rules/sub/b.yara"; rule a > "$r/rules/sub/dup/a.yar"
+echo readme > "$r/README.md"
+yara_case yaragood "$(make_repo good)" ICEWATER
+check "yara good: exits 0" rc_is yaragood 0
+check "yara good: source replaced as a whole (rule deleted upstream removed)" \
+    listing_is "$SCRATCH/yaragood/yara/icewater" "./a.yar ./b.yara "
+check "yara good: no staging leftovers" no_leftovers "$SCRATCH/yaragood/yara"
+
+# Hostile repository: symlinks to the process environment, to the clone's .git/config
+# and to a file outside the clone. The source must be refused and nothing copied.
+r="$SCRATCH/repos/symlink"; mkdir -p "$r"
+rule good > "$r/good.yar"
+ln -s /proc/self/environ "$r/leak.yar"
+ln -s .git/config "$r/cfg.yar"
+ln -s "$SCRATCH/outside/marker.txt" "$r/abs.yara"
+yara_case yarasym "$(make_repo symlink)" ICEWATER
+check "yara symlinks: exits 3 (source refused)" rc_is yarasym 3
+check "yara symlinks: previous directory unchanged" same_tree "$SCRATCH/yarasym/previous-yara" "$SCRATCH/yarasym/yara"
+check "yara symlinks: no symlink under yara/" no_symlinks "$SCRATCH/yarasym/yara"
+check "yara symlinks: fake key not under yara/" tree_lacks_text "$SCRATCH/yarasym/yara" "$FAKE_KEY"
+check "yara symlinks: outside marker not under yara/" tree_lacks_text "$SCRATCH/yarasym/yara" "$MARKER"
+check "yara symlinks: no git config under yara/" tree_lacks_text "$SCRATCH/yarasym/yara" "[core]"
+
+# A symlinked folder is not followed: its rule files are not taken.
+r="$SCRATCH/repos/linkdir"; mkdir -p "$r"
+rule good > "$r/good.yar"
+ln -s "$SCRATCH/outside" "$r/linked"
+yara_case yaralinkdir "$(make_repo linkdir)" ICEWATER SYNC_ALLOW_SHRINK=1
+check "yara symlinked folder: exits 0" rc_is yaralinkdir 0
+check "yara symlinked folder: only the regular rule file taken" listing_is "$SCRATCH/yaralinkdir/yara/icewater" "./good.yar "
+check "yara symlinked folder: outside marker not under yara/" tree_lacks_text "$SCRATCH/yaralinkdir/yara" "$MARKER"
+
+# The configured rule subdirectory itself is a symlink pointing outside the clone.
+r="$SCRATCH/repos/filterlink"; mkdir -p "$r"
+rule top > "$r/top.yar"
+ln -s "$SCRATCH/outside" "$r/yara"
+yara_case yarafilter "$(make_repo filterlink)" SIGNATURE_BASE
+check "yara symlinked rule folder: exits 3" rc_is yarafilter 3
+check "yara symlinked rule folder: previous directory unchanged" same_tree "$SCRATCH/yarafilter/previous-yara" "$SCRATCH/yarafilter/yara"
+
+# Two different files with the same name in different folders.
+r="$SCRATCH/repos/collide"; mkdir -p "$r/x" "$r/y"
+rule one > "$r/x/same.yar"; rule two > "$r/y/same.yar"
+yara_case yaracollide "$(make_repo collide)" ICEWATER
+check "yara name collision: exits 3" rc_is yaracollide 3
+check "yara name collision: previous directory unchanged" same_tree "$SCRATCH/yaracollide/previous-yara" "$SCRATCH/yaracollide/yara"
+
+# Size caps per file and per source.
+r="$SCRATCH/repos/big"; mkdir -p "$r"
+rule small > "$r/small.yar"
+{ rule big; head -c 2000 /dev/zero | tr '\0' '/'; echo; } > "$r/big.yar"
+url_big="$(make_repo big)"
+yara_case yarabigfile "$url_big" ICEWATER YARA_MAX_FILE_BYTES=1000
+yara_case yarabigsource "$url_big" ICEWATER YARA_MAX_SOURCE_BYTES=100
+check "yara file over the size cap: exits 3" rc_is yarabigfile 3
+check "yara file over the size cap: previous directory unchanged" same_tree "$SCRATCH/yarabigfile/previous-yara" "$SCRATCH/yarabigfile/yara"
+check "yara source over the size cap: exits 3" rc_is yarabigsource 3
+check "yara source over the size cap: previous directory unchanged" same_tree "$SCRATCH/yarabigsource/previous-yara" "$SCRATCH/yarabigsource/yara"
+
+# Shrink guard: previous source has 10 files, upstream 2.
+r="$SCRATCH/repos/few"; mkdir -p "$r"
+rule f1 > "$r/f1.yar"; rule f2 > "$r/f2.yar"
+url_few="$(make_repo few)"
+for name in yarashrink yarashrinkok; do
+    new_case "$name"
+    conf "$name" ICEWATER_ENABLED=true "ICEWATER_REPO=\"$url_few\""
+    mkdir -p "$SCRATCH/$name/yara/icewater"
+    for i in $(seq 1 10); do rule "p$i" > "$SCRATCH/$name/yara/icewater/p$i.yar"; done
+    cp -R "$SCRATCH/$name/yara" "$SCRATCH/$name/previous-yara"
+done
+run_sync yarashrink -- --category yara
+run_sync yarashrinkok SYNC_ALLOW_SHRINK=1 -- --category yara
+check "yara shrink (2 of 10): exits 3" rc_is yarashrink 3
+check "yara shrink: previous directory unchanged" same_tree "$SCRATCH/yarashrink/previous-yara" "$SCRATCH/yarashrink/yara"
+check "yara shrink override: exits 0" rc_is yarashrinkok 0
+check "yara shrink override: source replaced" listing_is "$SCRATCH/yarashrinkok/yara/icewater" "./f1.yar ./f2.yar "
+
+yara_case yaraclonefail "file://$SCRATCH/repos/does-not-exist" ICEWATER
+check "yara clone failure: exits 3" rc_is yaraclonefail 3
+check "yara clone failure: previous directory unchanged" same_tree "$SCRATCH/yaraclonefail/previous-yara" "$SCRATCH/yaraclonefail/yara"
+
+# In GitHub Actions the third-party parts must not run with the secret present.
+yara_case yaraguard "file://$SCRATCH/repos/good" ICEWATER GITHUB_ACTIONS=true
+check "yara in GitHub Actions with ABUSECH_AUTH_KEY set: refused with exit 2" rc_is yaraguard 2
+check "yara in GitHub Actions with ABUSECH_AUTH_KEY set: nothing changed" same_tree "$SCRATCH/yaraguard/previous-yara" "$SCRATCH/yaraguard/yara"
+yara_case yaraguardok "file://$SCRATCH/repos/good" ICEWATER GITHUB_ACTIONS=true ABUSECH_AUTH_KEY=
+check "yara in GitHub Actions without the secret: exits 0" rc_is yaraguardok 0
+
+# ─── Whole-run properties (before the abort cases, which leave *.new behind) ────
+
+dumps_exist() { [[ -n "$(find "$ENVDUMP" -name 'git.*')" && -n "$(find "$ENVDUMP" -name 'curl.*')" ]]; }
+check "git and curl were run through the environment shims" dumps_exist
+check "key not in the environment of any git or curl child process" tree_lacks_text "$ENVDUMP" "$FAKE_KEY"
+check "auth key never printed or written" tree_lacks_text "$SCRATCH" "$FAKE_KEY"
+check "no leftover temp or staging files" no_leftovers "$SCRATCH"
+no_error_text() { ! grep -rli -E "410 gone|auth-key|<html" "$SCRATCH"/*/hashes "$SCRATCH"/*/ioc > /dev/null; }
+check "no error text in data files" no_error_text
+
+# ─── Exit codes ──────────────────────────────────────────
+
+# An internal error (here: ioc/ is a file, so publishing fails) aborts the run.
+ioc_case abortdir IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20
+rm -rf "$SCRATCH/abortdir/ioc"; echo file > "$SCRATCH/abortdir/ioc"
+run_sync abortdir -- --category ioc
+check "abort: exit status is neither 0 nor 3" rc_is_abort abortdir
+
+# A command failing with status 3 under set -e must not look like "finished, feeds failed".
+ioc_case abort3 IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20
+mkdir -p "$SCRATCH/abort3/shim"
+printf '#!/bin/sh\nexit 3\n' > "$SCRATCH/abort3/shim/mv"; chmod +x "$SCRATCH/abort3/shim/mv"
+run_sync abort3 PATH="$SCRATCH/abort3/shim:$SHIM:$PATH" -- --category ioc
+check "abort with status 3 from a command: reported as 1" rc_is abort3 1
+
+new_case usage
+run_sync usage -- --category bogus
+check "unknown category: exit 2" rc_is usage 2
+run_sync usage -- --category
+check "missing category value: exit 2" rc_is usage 2
+run_sync usage -- --category hashes,bogus
+check "unknown category in a list: exit 2" rc_is usage 2
+
+# ─── ci/sync-step.sh (workflow logic) ────────────────────
+
+STEP="$ROOT/ci/sync-step.sh"
+plan_is() { [[ "$(bash "$STEP" plan "$1" "$2" 2>/dev/null)" == "$3" ]]; }
+check "plan third-party all = yara,clamav" plan_is third-party all yara,clamav
+check "plan feeds all = hashes,ioc" plan_is feeds all hashes,ioc
+check "plan third-party yara = yara" plan_is third-party yara yara
+check "plan feeds ioc = ioc" plan_is feeds ioc ioc
+check "plan third-party hashes = nothing" plan_is third-party hashes ""
+check "plan feeds clamav = nothing" plan_is feeds clamav ""
+plan_rejects() { ! bash "$STEP" plan "$1" "$2" > /dev/null 2>&1; }
+check "plan rejects an unknown category" plan_rejects feeds 'all;id'
+
+# decide_is EXPECTED RC...: EXPECTED is "commit=X failed=Y".
+decide_is() {
+    local expected="$1" out="$SCRATCH/decide.out"; shift
+    : > "$out"
+    GITHUB_OUTPUT="$out" bash "$STEP" decide "$@" || return 1
+    [[ "$(tr '\n' ' ' < "$out")" == "$expected " ]]
+}
+check "decide 0 0 -> commit, not failed" decide_is "commit=true failed=false" 0 0
+check "decide 0 3 -> commit, failed" decide_is "commit=true failed=true" 0 3
+check "decide skip 3 -> commit, failed" decide_is "commit=true failed=true" skip 3
+check "decide skip skip -> commit (nothing to add), not failed" decide_is "commit=true failed=false" skip skip
+check "decide 1 0 -> no commit, failed" decide_is "commit=false failed=true" 1 0
+check "decide 2 skip -> no commit, failed" decide_is "commit=false failed=true" 2 skip
+check "decide 3 143 -> no commit, failed" decide_is "commit=false failed=true" 3 143
+check "decide with an empty status -> no commit, failed" decide_is "commit=false failed=true" "" 0
+
+# step_rc NAME PART [VAR=VALUE...]: runs "ci/sync-step.sh run PART" in a case directory.
+step_rc() {
+    local d="$SCRATCH/$1" part="$2"; shift 2
+    : > "$d/gh.out"
+    env -u GITHUB_ACTIONS -u SYNC_ALLOW_SHRINK PATH="$SHIM:$PATH" SYNC_ALLOW_LOOPBACK_HTTP=1 \
+        GITHUB_OUTPUT="$d/gh.out" "$@" bash "$d/ci/sync-step.sh" run "$part" > "$d/step.log" 2>&1 || return 1
+    cat "$d/gh.out"
+}
+new_case steps
+conf steps MALWAREBAZAAR_ENABLED=true "MALWAREBAZAAR_URL=\"$BASE/auth/sha256\"" MALWAREBAZAAR_MIN=100
+check "run third-party with category hashes -> rc=skip" \
+    test "$(step_rc steps third-party SYNC_CATEGORY=hashes)" = "rc=skip"
+check "run feeds with category hashes and the key -> rc=0" \
+    test "$(step_rc steps feeds SYNC_CATEGORY=hashes ABUSECH_AUTH_KEY="$FAKE_KEY")" = "rc=0"
+check "run feeds with category hashes without the key -> rc=3" \
+    test "$(step_rc steps feeds SYNC_CATEGORY=hashes)" = "rc=3"
+check "run third-party in GitHub Actions with the key present -> rc=2" \
+    test "$(step_rc steps third-party SYNC_CATEGORY=yara GITHUB_ACTIONS=true ABUSECH_AUTH_KEY="$FAKE_KEY")" = "rc=2"
+check "run feeds with an unknown category -> rc=2" \
+    test "$(step_rc steps feeds SYNC_CATEGORY=bogus)" = "rc=2"
+
+# ─── Workflow file ───────────────────────────────────────
+
+# wf_steps: the workflow's lines prefixed with the number of the step they belong to.
+wf_steps() { awk '/^      - /{n++} n{print n "\t" $0}' "$WF"; }
+steps_with() { wf_steps | grep -F -- "$1" | cut -f1 | sort -u | tr '\n' ' '; }
+count_in_wf() { grep -cF -- "$1" "$WF"; }
+same_step() { [[ -n "$(steps_with "$1")" && "$(steps_with "$1")" == "$(steps_with "$2")" ]]; }
+wf_has() { grep -qE -- "$1" "$WF"; }
+wf_lacks() { ! grep -qE -- "$1" "$WF"; }
+once_in_wf() { [[ "$(count_in_wf "$1")" -eq 1 ]]; }
+check "workflow: checkout pinned by commit SHA" wf_has '^      - uses: actions/checkout@[0-9a-f]{40}( |$)'
+check "workflow: checkout does not persist credentials" wf_has '^          persist-credentials: false$'
+check "workflow: ABUSECH_AUTH_KEY referenced once" once_in_wf 'secrets.ABUSECH_AUTH_KEY'
+check "workflow: ABUSECH_AUTH_KEY only in the feeds step" same_step 'secrets.ABUSECH_AUTH_KEY' 'id: feeds'
+step_has() { # step_has STEP_MARKER TEXT: TEXT occurs in the step that contains STEP_MARKER
+    local n
+    n="$(steps_with "$1" | tr -d ' ')"
+    [[ -n "$n" ]] && wf_steps | awk -F'\t' -v n="$n" '$1 == n' | grep -qF -- "$2"
+}
+no_secret_in_third_party() { ! step_has 'id: third_party' 'secrets.'; }
+check "workflow: third-party step has no secret" no_secret_in_third_party
+check "workflow: GITHUB_TOKEN referenced once" once_in_wf 'secrets.GITHUB_TOKEN'
+check "workflow: GITHUB_TOKEN only in the commit step" same_step 'secrets.GITHUB_TOKEN' 'name: Commit and push'
+check "workflow: commit step gated on decide" same_step "if: steps.decide.outputs.commit == 'true'" 'name: Commit and push'
+check "workflow: final step fails on decide" wf_has "^        if: steps\.decide\.outputs\.failed == .true.\$"
+check "workflow: no continue-on-error" wf_lacks 'continue-on-error'
+check "workflow: sync steps run through ci/sync-step.sh" same_step 'ci/sync-step.sh run third-party' 'id: third_party'
+check ".gitignore: *.new ignored" grep -qxF '*.new' "$ROOT/.gitignore"
+check ".gitignore: YARA staging ignored" grep -qxF 'yara/.sync-*' "$ROOT/.gitignore"
 
 echo "failures: $FAILS"
 [[ "$FAILS" -eq 0 ]]

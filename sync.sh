@@ -11,10 +11,29 @@
 #   ./sync.sh --category yara        # Only YARA rules
 #   ./sync.sh --category clamav      # Only ClamAV
 #   ./sync.sh --category ioc         # Only IOC feeds
+#   ./sync.sh --category yara,clamav # Several categories
 #   ./sync.sh --stats                # Show current database stats
+#
+# Exit status: 0 all enabled feeds updated, 3 finished with failed feeds (previous data
+# kept for those), 2 usage error, anything else: aborted, do not commit the tree.
 #
 
 set -euo pipefail
+export LC_ALL=C
+
+# Keep the abuse.ch Auth-Key in an unexported shell variable and remove it from the
+# environment before any child process starts, so git, curl and cp never inherit it.
+# (The workflow also runs the third-party parts in a step that has no secret at all.)
+SYNC_ABUSECH_KEY="${ABUSECH_AUTH_KEY:-}"
+export -n SYNC_ABUSECH_KEY
+unset ABUSECH_AUTH_KEY
+
+# Exit codes: 0 every enabled feed updated; 3 the run finished but some feeds failed
+# (their previous data kept, everything else consistent); 2 usage error; any other
+# non-zero status means the run aborted and the tree must not be committed.
+EXIT_USAGE=2
+EXIT_FEEDS_FAILED=3
+SYNC_DONE=false
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONF="$SCRIPT_DIR/sync.conf"
@@ -23,26 +42,90 @@ STATS_ONLY=false
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 DATE_SHORT=$(date -u +"%Y-%m-%d")
 
+usage() { echo "Usage: $0 [--category all|hashes|yara|clamav|ioc[,...]] [--stats]"; }
+
 # ─── Parse args ──────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --category) CATEGORY="$2"; shift 2 ;;
+        --category)
+            if [[ $# -lt 2 ]]; then usage; exit "$EXIT_USAGE"; fi
+            CATEGORY="$2"; shift 2 ;;
         --stats)    STATS_ONLY=true; shift ;;
-        -h|--help)
-            echo "Usage: $0 [--category all|hashes|yara|clamav|ioc] [--stats]"
-            exit 0 ;;
-        *) echo "Unknown: $1"; exit 1 ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "Unknown: $1"; usage; exit "$EXIT_USAGE" ;;
     esac
 done
 
+# --category takes one category or a comma-separated list.
+CATS=","
+IFS=, read -r -a cat_list <<< "$CATEGORY"
+for c in "${cat_list[@]}"; do
+    case "$c" in
+        all) CATS=",hashes,yara,clamav,ioc," ;;
+        hashes|yara|clamav|ioc) [[ "$CATS" == *",$c,"* ]] || CATS="$CATS$c," ;;
+        *) echo "Unknown category: $c"; usage; exit "$EXIT_USAGE" ;;
+    esac
+done
+if [[ "$CATS" == "," ]]; then
+    usage
+    exit "$EXIT_USAGE"
+fi
+want() { [[ "$CATS" == *",$1,"* ]]; }
+
+# In GitHub Actions the third-party parts (cloned YARA repositories, ClamAV) must run in
+# a step without the abuse.ch secret. Refuse a run that would mix them.
+if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "$SYNC_ABUSECH_KEY" ]] && { want yara || want clamav; }; then
+    echo "Refusing to sync yara or clamav with ABUSECH_AUTH_KEY set; run them in a step without secrets."
+    exit "$EXIT_USAGE"
+fi
+
 # ─── Load config ─────────────────────────────────────
+# shellcheck source=sync.conf
 [[ -f "$CONF" ]] && source "$CONF"
 DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
 GIT_DEPTH=${GIT_DEPTH:-1}
+SHRINK_MIN_PERCENT=${SHRINK_MIN_PERCENT:-50}
+YARA_MAX_FILE_BYTES=${YARA_MAX_FILE_BYTES:-4194304}
+YARA_MAX_SOURCE_BYTES=${YARA_MAX_SOURCE_BYTES:-67108864}
+YARA_MIN=${YARA_MIN:-1}
+for v in DOWNLOAD_TIMEOUT GIT_DEPTH SHRINK_MIN_PERCENT YARA_MAX_FILE_BYTES YARA_MAX_SOURCE_BYTES YARA_MIN; do
+    if [[ ! "${!v}" =~ ^[0-9]+$ ]]; then
+        echo "sync.conf: $v must be a non-negative integer"
+        exit "$EXIT_USAGE"
+    fi
+done
 
 # Private work directory for downloads and clones; removed on exit.
+# A YARA source directory is swapped in with two renames (old out, new in). If the run
+# aborts between them, on_exit puts the old directory back. Staging directories live
+# next to their target (same file system) and are git-ignored (yara/.sync-*).
+WORK=""
+PENDING_STAGE=""
+PENDING_TARGET=""
+PENDING_OLD=""
+on_exit() {
+    local rc=$?
+    if [[ -n "$PENDING_TARGET" && -n "$PENDING_OLD" && ! -e "$PENDING_TARGET" && -d "$PENDING_OLD" ]]; then
+        mv -- "$PENDING_OLD" "$PENDING_TARGET" || true
+    fi
+    if [[ -n "$PENDING_OLD" ]]; then
+        rm -rf -- "$(dirname "$PENDING_OLD")"
+    fi
+    if [[ -n "$PENDING_STAGE" ]]; then
+        rm -rf -- "$PENDING_STAGE"
+    fi
+    if [[ -n "$WORK" ]]; then
+        rm -rf -- "$WORK"
+    fi
+    # Only the end of a completed run may report EXIT_FEEDS_FAILED; a command that
+    # failed with the same status under set -e is an abort.
+    if [[ $rc -eq $EXIT_FEEDS_FAILED && "$SYNC_DONE" != "true" ]]; then
+        rc=1
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/prx-sd-sync.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
 
 # ─── Helpers ─────────────────────────────────────────
 R='\033[1;31m' G='\033[1;32m' B='\033[1;34m' C='\033[1;36m' Y='\033[1;33m' N='\033[0m'
@@ -65,6 +148,14 @@ header() {
 source "$SCRIPT_DIR/lib/feed.sh"
 
 # ─── Stats ───────────────────────────────────────────
+line_count() {
+    if [[ -f "$1" ]]; then
+        wc -l < "$1" | tr -d ' '
+    else
+        echo 0
+    fi
+}
+
 show_stats() {
     header "PRX-SD Signatures Database Stats"
 
@@ -74,9 +165,9 @@ show_stats() {
     md5_count=$(cat "$SCRIPT_DIR"/hashes/md5/*.txt 2>/dev/null | grep -cv '^#\|^$' || true)
     yara_files=$(find "$SCRIPT_DIR/yara" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l || true)
     yara_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" 2>/dev/null | wc -l || true)
-    ioc_ips=$(cat "$SCRIPT_DIR/ioc/ip-blocklist.txt" 2>/dev/null | wc -l || true)
-    ioc_domains=$(cat "$SCRIPT_DIR/ioc/domain-blocklist.txt" 2>/dev/null | wc -l || true)
-    ioc_urls=$(cat "$SCRIPT_DIR/ioc/url-blocklist.txt" 2>/dev/null | wc -l || true)
+    ioc_ips=$(line_count "$SCRIPT_DIR/ioc/ip-blocklist.txt")
+    ioc_domains=$(line_count "$SCRIPT_DIR/ioc/domain-blocklist.txt")
+    ioc_urls=$(line_count "$SCRIPT_DIR/ioc/url-blocklist.txt")
 
     local clamav_size="0"
     if [[ -f "$SCRIPT_DIR/clamav/main.cvd" ]]; then
@@ -150,7 +241,7 @@ sync_hashes() {
             raw="$WORK/VirusShare_$i.raw"
             if fetch_to "VirusShare_$i" "https://virusshare.com/hashfiles/VirusShare_$(printf '%05d' "$i").md5" "$raw" \
                 && reject_markup "VirusShare_$i" "$raw"; then
-                { grep -v '^#' "$raw" || true; } | tr -d '\r' | { grep -v '^$' || true; } | tr 'A-F' 'a-f' \
+                { grep -av '^#' "$raw" || true; } | tr -d '\r' | { grep -av '^$' || true; } | tr 'A-F' 'a-f' \
                     | awk '{print $1 " VirusShare.MD5"}' > "$raw.norm"
                 if validate_lines "VirusShare_$i" "$raw.norm" "$RE_MD5_LINE" "${VIRUSSHARE_MIN:-1000}"; then
                     cat "$raw.norm" >> "$all"
@@ -161,9 +252,10 @@ sync_hashes() {
                 ok_all=false
             fi
         done
-        if [[ "$ok_all" == "true" ]]; then
+        if [[ "$ok_all" == "true" ]] \
+            && shrink_ok VirusShare "$(count_entries "$SCRIPT_DIR/hashes/md5/virusshare.txt")" "$(grep -ac . "$all" || true)"; then
             install_hash_file "$SCRIPT_DIR/hashes/md5/virusshare.txt" "VirusShare" "$all"
-            ok "VirusShare: $(grep -c . "$all") MD5 hashes"
+            ok "VirusShare: $(grep -ac . "$all") MD5 hashes"
         fi
     fi
 
@@ -180,31 +272,170 @@ sync_hashes() {
 #  YARA RULES
 # ═══════════════════════════════════════════════════════
 
+# yara_cleanup TMPDIR: removes the clone and any staging directory.
+yara_cleanup() {
+    rm -rf -- "$1"
+    if [[ -n "$PENDING_STAGE" ]]; then
+        rm -rf -- "$PENDING_STAGE"
+        PENDING_STAGE=""
+    fi
+}
+
+# yara_source_fail NAME REASON TMPDIR: records the failure, then cleans up.
+yara_source_fail() {
+    feed_fail "$1" "$2"
+    yara_cleanup "$3"
+}
+
+# sync_git_repo NAME URL TARGET [SUBDIR]
+# Clones URL and replaces TARGET with the .yar/.yara files found under SUBDIR of the
+# clone, flattened into one directory. The repository content is untrusted:
+#   - only regular files are taken; a rule-named symlink or special file, or a SUBDIR
+#     that is a symlink or resolves outside the clone, refuses the whole source;
+#   - each rule file's directory must resolve inside the clone;
+#   - two different files with the same name refuse the source (identical copies are
+#     taken once); files over YARA_MAX_FILE_BYTES, a source over YARA_MAX_SOURCE_BYTES,
+#     fewer than YARA_MIN files, or a shrink below SHRINK_MIN_PERCENT refuse it;
+#   - the files are copied into a staging directory next to TARGET, and TARGET is
+#     replaced as a whole with renames, so rules deleted upstream disappear and a
+#     failed copy never leaves a partial directory.
+# A refused source keeps its previous directory untouched.
 sync_git_repo() {
     local name="$1" url="$2" target="$3" filter="${4:-}"
 
     log "Syncing $name..."
-    local tmp_dir err_file="$WORK/git-$name.err"
+    local tmp_dir err_file
     tmp_dir="$(mktemp -d "$WORK/clone.XXXXXX")"
+    err_file="$tmp_dir/git.err"
 
     if ! GIT_TERMINAL_PROMPT=0 git clone --depth "$GIT_DEPTH" --single-branch -q "$url" "$tmp_dir/repo" 2>"$err_file"; then
-        feed_fail "$name" "git clone failed: $(head -c 200 "$err_file" | tr '\n' ' ')"
-        rm -rf "$tmp_dir"
+        yara_source_fail "$name" "git clone failed: $(head -c 200 "$err_file" | tr -c '[:print:]' ' ')" "$tmp_dir"
         return 0
     fi
-    local srcdir="$tmp_dir/repo"
-    [[ -n "$filter" ]] && srcdir="$srcdir/$filter"
-    local found
-    found=$(find "$srcdir" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
-    if [[ "$found" -lt 1 ]]; then
-        feed_fail "$name" "clone contains no .yar/.yara files"
-        rm -rf "$tmp_dir"
+    local clone="$tmp_dir/repo" srcdir="$tmp_dir/repo"
+    [[ -n "$filter" ]] && srcdir="$clone/$filter"
+    if [[ -L "$srcdir" || ! -d "$srcdir" ]]; then
+        yara_source_fail "$name" "rule directory '${filter:-.}' is missing or a symlink" "$tmp_dir"
         return 0
     fi
-    mkdir -p "$target"
-    find "$srcdir" \( -name "*.yar" -o -name "*.yara" \) -exec cp {} "$target/" \;
-    ok "$name: $found rule files"
-    rm -rf "$tmp_dir"
+    local clone_real src_real
+    clone_real="$(cd -P "$clone" && pwd -P)"
+    src_real="$(cd -P "$srcdir" && pwd -P)"
+    if [[ "$src_real" != "$clone_real" && "$src_real" != "$clone_real/"* ]]; then
+        yara_source_fail "$name" "rule directory resolves outside the clone" "$tmp_dir"
+        return 0
+    fi
+
+    # find -P (the default) never follows symlinks, so links are seen as links.
+    local odd big
+    odd=$(find "$src_real" \( -name '*.yar' -o -name '*.yara' \) ! -type f ! -type d | wc -l | tr -d ' ')
+    if [[ "$odd" -ne 0 ]]; then
+        yara_source_fail "$name" "$odd rule-named entries are symlinks or special files" "$tmp_dir"
+        return 0
+    fi
+    big=$(find "$src_real" -type f \( -name '*.yar' -o -name '*.yara' \) -size +"${YARA_MAX_FILE_BYTES}"c | wc -l | tr -d ' ')
+    if [[ "$big" -ne 0 ]]; then
+        yara_source_fail "$name" "$big rule files are larger than $YARA_MAX_FILE_BYTES bytes" "$tmp_dir"
+        return 0
+    fi
+    local list="$tmp_dir/files"
+    if ! find "$src_real" -type f \( -name '*.yar' -o -name '*.yara' \) -print0 > "$list.unsorted" \
+        || ! sort -z "$list.unsorted" > "$list"; then
+        yara_source_fail "$name" "could not list the rule files" "$tmp_dir"
+        return 0
+    fi
+
+    local parent stage
+    parent="$(dirname "$target")"
+    mkdir -p "$parent"
+    stage="$(mktemp -d "$parent/.sync-new.XXXXXX")"
+    PENDING_STAGE="$stage"
+    chmod 755 "$stage"
+
+    local f dir base last_dir="" dir_real="" count=0 bad=""
+    while IFS= read -r -d '' f; do
+        dir="${f%/*}"
+        if [[ "$dir" != "$last_dir" ]]; then
+            if ! dir_real="$(cd -P "$dir" && pwd -P)"; then
+                bad="a rule directory cannot be resolved"
+                break
+            fi
+            last_dir="$dir"
+        fi
+        if [[ "$dir_real" != "$clone_real" && "$dir_real" != "$clone_real/"* ]]; then
+            bad="a rule file resolves outside the clone"
+            break
+        fi
+        if [[ -L "$f" || ! -f "$f" ]]; then
+            bad="a rule file is not a regular file"
+            break
+        fi
+        base="${f##*/}"
+        if [[ -e "$stage/$base" || -L "$stage/$base" ]]; then
+            if cmp -s -- "$f" "$stage/$base"; then
+                continue
+            fi
+            bad="two different rule files in different folders have the same name"
+            break
+        fi
+        if ! cp -P -- "$f" "$stage/$base"; then
+            bad="copying a rule file failed"
+            break
+        fi
+        count=$((count + 1))
+    done < "$list"
+    if [[ -n "$bad" ]]; then
+        yara_source_fail "$name" "$bad" "$tmp_dir"
+        return 0
+    fi
+
+    local stray total old_count=0
+    stray=$(find "$stage" -mindepth 1 ! -type f | wc -l | tr -d ' ')
+    if [[ "$stray" -ne 0 ]]; then
+        yara_source_fail "$name" "staging directory holds entries that are not regular files" "$tmp_dir"
+        return 0
+    fi
+    if [[ "$count" -lt "$YARA_MIN" ]]; then
+        yara_source_fail "$name" "clone contains $count .yar/.yara files, minimum is $YARA_MIN" "$tmp_dir"
+        return 0
+    fi
+    total=$(find "$stage" -type f -exec cat -- {} + | wc -c | tr -d ' ')
+    if [[ "$total" -gt "$YARA_MAX_SOURCE_BYTES" ]]; then
+        yara_source_fail "$name" "rule files total $total bytes, more than $YARA_MAX_SOURCE_BYTES" "$tmp_dir"
+        return 0
+    fi
+    if [[ -d "$target" ]]; then
+        old_count=$(find "$target" -type f \( -name '*.yar' -o -name '*.yara' \) | wc -l | tr -d ' ')
+    fi
+    if ! shrink_ok "$name" "$old_count" "$count"; then
+        yara_cleanup "$tmp_dir"
+        return 0
+    fi
+
+    # Swap: old directory out, staged directory in. on_exit undoes a half-done swap.
+    local old=""
+    if [[ -e "$target" || -L "$target" ]]; then
+        old="$(mktemp -d "$parent/.sync-old.XXXXXX")"
+        PENDING_TARGET="$target"
+        PENDING_OLD="$old/prev"
+        mv -- "$target" "$old/prev"
+    fi
+    mv -- "$stage" "$target"
+    PENDING_STAGE=""
+    PENDING_TARGET=""
+    PENDING_OLD=""
+    [[ -n "$old" ]] && rm -rf -- "$old"
+    rm -rf -- "$tmp_dir"
+    ok "$name: $count rule files"
+}
+
+# yara_source NAME PREFIX DIR [SUBDIR]: syncs one repository when <PREFIX>_ENABLED is
+# true (the default), from <PREFIX>_REPO into yara/DIR.
+yara_source() {
+    local enabled="${2}_ENABLED" repo="${2}_REPO"
+    if [[ "${!enabled:-true}" == "true" ]]; then
+        sync_git_repo "$1" "${!repo:-}" "$SCRIPT_DIR/yara/$3" "${4:-}"
+    fi
 }
 
 sync_yara() {
@@ -224,29 +455,14 @@ sync_yara() {
     fi
 
     # --- Git-based YARA sources ---
-    [[ "${ICEWATER_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "Icewater" "${ICEWATER_REPO}" "$SCRIPT_DIR/yara/icewater"
-
-    [[ "${SIGNATURE_BASE_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "signature-base" "${SIGNATURE_BASE_REPO}" "$SCRIPT_DIR/yara/signature-base" "yara"
-
-    [[ "${YARA_RULES_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "Yara-Rules" "${YARA_RULES_REPO}" "$SCRIPT_DIR/yara/yara-rules"
-
-    [[ "${ELASTIC_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "Elastic" "${ELASTIC_REPO}" "$SCRIPT_DIR/yara/elastic" "yara"
-
-    [[ "${GCTI_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "Google GCTI" "${GCTI_REPO}" "$SCRIPT_DIR/yara/gcti"
-
-    [[ "${REVERSINGLABS_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "ReversingLabs" "${REVERSINGLABS_REPO}" "$SCRIPT_DIR/yara/reversinglabs"
-
-    [[ "${ESET_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "ESET" "${ESET_REPO}" "$SCRIPT_DIR/yara/eset"
-
-    [[ "${INQUEST_ENABLED:-true}" == "true" ]] && \
-        sync_git_repo "InQuest" "${INQUEST_REPO}" "$SCRIPT_DIR/yara/inquest"
+    yara_source "Icewater" ICEWATER icewater
+    yara_source "signature-base" SIGNATURE_BASE signature-base yara
+    yara_source "Yara-Rules" YARA_RULES yara-rules
+    yara_source "Elastic" ELASTIC elastic yara
+    yara_source "Google GCTI" GCTI gcti
+    yara_source "ReversingLabs" REVERSINGLABS reversinglabs
+    yara_source "ESET" ESET eset
+    yara_source "InQuest" INQUEST inquest
 
     # --- Stats ---
     local total_files total_rules
@@ -297,58 +513,70 @@ sync_clamav() {
 # Each aggregate is rebuilt only when every enabled source for it validated;
 # otherwise the previous aggregate stays as it was.
 
-# finish_ioc LABEL OUT AGG ALLOK
+# finish_ioc LABEL OUT AGG ALLOK NSOURCES
+# NSOURCES is the number of enabled sources; an aggregate with none is skipped.
 finish_ioc() {
-    local label="$1" out="$2" agg="$3" allok="$4" norm="$WORK/$label.sorted"
+    local label="$1" out="$2" agg="$3" allok="$4" nsources="$5"
+    local norm="$WORK/$label.sorted"
+    if [[ "$nsources" -eq 0 ]]; then
+        log "$label blocklist: no sources enabled, skipped"
+        return 0
+    fi
     if [[ "$allok" != "true" ]]; then
         warn "$label blocklist: a source failed, previous file kept"
         return 0
     fi
-    sort -u "$agg" | grep -v '^$' > "$norm" || true
+    sort -u "$agg" | { grep -av '^$' || true; } > "$norm"
     if [[ ! -s "$norm" ]]; then
-        feed_fail "$label blocklist" "no sources enabled or no entries"
+        feed_fail "$label blocklist" "no entries"
         return 0
     fi
+    shrink_ok "$label blocklist" "$(count_entries "$out")" "$(grep -ac . "$norm" || true)" || return 0
     publish_list "$out" "$norm"
-    ok "$label blocklist: $(grep -c . "$norm") unique entries"
+    ok "$label blocklist: $(grep -ac . "$norm") unique entries"
 }
 
 sync_ioc() {
     header "Syncing IOC Feeds (IP/Domain/URL)"
 
-    local ioc_dir="$SCRIPT_DIR/ioc" agg allok
+    local ioc_dir="$SCRIPT_DIR/ioc" agg allok n
 
     log "Aggregating IP blocklists..."
-    agg="$WORK/ip.agg"; : > "$agg"; allok=true
+    agg="$WORK/ip.agg"; : > "$agg"; allok=true; n=0
     if [[ "${IPSUM_ENABLED:-true}" == "true" ]]; then
+        n=$((n + 1))
         ioc_source IPsum "${IPSUM_URL:-https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt}" - \
             extract_ipsum "$RE_IPV4_LINE" "${IPSUM_MIN:-1000}" "$agg" || allok=false
     fi
     if [[ "${FIREHOL_ENABLED:-true}" == "true" ]]; then
+        n=$((n + 1))
         ioc_source FireHOL "${FIREHOL_URL:-https://iplists.firehol.org/files/firehol_level1.netset}" - \
             extract_netset "$RE_IPV4_LINE" "${FIREHOL_MIN:-100}" "$agg" || allok=false
     fi
     if [[ "${ET_COMPROMISED_ENABLED:-true}" == "true" ]]; then
+        n=$((n + 1))
         ioc_source ET-compromised "${ET_COMPROMISED_URL:-https://rules.emergingthreats.net/blockrules/compromised-ips.txt}" - \
             extract_netset "$RE_IPV4_LINE" "${ET_COMPROMISED_MIN:-50}" "$agg" || allok=false
     fi
-    finish_ioc IP "$ioc_dir/ip-blocklist.txt" "$agg" "$allok"
+    finish_ioc IP "$ioc_dir/ip-blocklist.txt" "$agg" "$allok" "$n"
 
     log "Aggregating domain blocklists..."
-    agg="$WORK/domain.agg"; : > "$agg"; allok=true
+    agg="$WORK/domain.agg"; : > "$agg"; allok=true; n=0
     if [[ "${SANS_ENABLED:-true}" == "true" ]]; then
+        n=$((n + 1))
         ioc_source SANS "${SANS_URL:-https://isc.sans.edu/feeds/suspiciousdomains_High.txt}" - \
             extract_domains "$RE_DOMAIN_LINE" "${SANS_MIN:-10}" "$agg" || allok=false
     fi
-    finish_ioc Domain "$ioc_dir/domain-blocklist.txt" "$agg" "$allok"
+    finish_ioc Domain "$ioc_dir/domain-blocklist.txt" "$agg" "$allok" "$n"
 
     log "Aggregating URL blocklists..."
-    agg="$WORK/url.agg"; : > "$agg"; allok=true
+    agg="$WORK/url.agg"; : > "$agg"; allok=true; n=0
     if [[ "${URLHAUS_URLS_ENABLED:-true}" == "true" ]]; then
+        n=$((n + 1))
         ioc_source URLhaus-URLs "${URLHAUS_URLS_URL:-https://urlhaus.abuse.ch/downloads/text_recent/}" auth \
             extract_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" || allok=false
     fi
-    finish_ioc URL "$ioc_dir/url-blocklist.txt" "$agg" "$allok"
+    finish_ioc URL "$ioc_dir/url-blocklist.txt" "$agg" "$allok" "$n"
 }
 
 # ═══════════════════════════════════════════════════════
@@ -357,26 +585,18 @@ sync_ioc() {
 
 header "PRX-SD Signatures Sync — $DATE_SHORT"
 
-case "$CATEGORY" in
-    all)
-        sync_hashes
-        sync_yara
-        sync_clamav
-        sync_ioc
-        ;;
-    hashes)  sync_hashes ;;
-    yara)    sync_yara ;;
-    clamav)  sync_clamav ;;
-    ioc)     sync_ioc ;;
-    *)       err "Unknown category: $CATEGORY"; exit 1 ;;
-esac
+if want hashes; then sync_hashes; fi
+if want yara;   then sync_yara; fi
+if want clamav; then sync_clamav; fi
+if want ioc;    then sync_ioc; fi
 
 echo ""
 show_stats
 echo ""
 
+SYNC_DONE=true
 if [[ ${#FAILED_FEEDS[@]} -gt 0 ]]; then
     err "Sync finished with ${#FAILED_FEEDS[@]} failed feed(s): ${FAILED_FEEDS[*]}"
-    exit 1
+    exit "$EXIT_FEEDS_FAILED"
 fi
 ok "Sync complete!"
