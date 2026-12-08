@@ -40,6 +40,10 @@ done
 DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
 GIT_DEPTH=${GIT_DEPTH:-1}
 
+# Private work directory for downloads and clones; removed on exit.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/prx-sd-sync.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
 # ─── Helpers ─────────────────────────────────────────
 R='\033[1;31m' G='\033[1;32m' B='\033[1;34m' C='\033[1;36m' Y='\033[1;33m' N='\033[0m'
 log()  { echo -e "${B}[SYNC]${N} $*"; }
@@ -57,16 +61,8 @@ header() {
     echo ""
 }
 
-write_header() {
-    local file="$1" source="$2" count="$3"
-    {
-        echo "# Source: $source"
-        echo "# Updated: $TIMESTAMP"
-        echo "# Count: $count"
-    } > "$file.hdr"
-    cat "$file.hdr" "$file.tmp" > "$file" 2>/dev/null || true
-    rm -f "$file.hdr" "$file.tmp"
-}
+# shellcheck source=lib/feed.sh
+source "$SCRIPT_DIR/lib/feed.sh"
 
 # ─── Stats ───────────────────────────────────────────
 show_stats() {
@@ -74,13 +70,13 @@ show_stats() {
 
     local sha_count md5_count yara_files yara_rules ioc_ips ioc_domains ioc_urls
 
-    sha_count=$(cat "$SCRIPT_DIR"/hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || echo 0)
-    md5_count=$(cat "$SCRIPT_DIR"/hashes/md5/*.txt 2>/dev/null | grep -cv '^#\|^$' || echo 0)
-    yara_files=$(find "$SCRIPT_DIR/yara" -name "*.yar" -o -name "*.yara" 2>/dev/null | wc -l)
-    yara_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" 2>/dev/null | wc -l)
-    ioc_ips=$(wc -l < "$SCRIPT_DIR/ioc/ip-blocklist.txt" 2>/dev/null || echo 0)
-    ioc_domains=$(wc -l < "$SCRIPT_DIR/ioc/domain-blocklist.txt" 2>/dev/null || echo 0)
-    ioc_urls=$(wc -l < "$SCRIPT_DIR/ioc/url-blocklist.txt" 2>/dev/null || echo 0)
+    sha_count=$(cat "$SCRIPT_DIR"/hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || true)
+    md5_count=$(cat "$SCRIPT_DIR"/hashes/md5/*.txt 2>/dev/null | grep -cv '^#\|^$' || true)
+    yara_files=$(find "$SCRIPT_DIR/yara" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l || true)
+    yara_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" 2>/dev/null | wc -l || true)
+    ioc_ips=$(cat "$SCRIPT_DIR/ioc/ip-blocklist.txt" 2>/dev/null | wc -l || true)
+    ioc_domains=$(cat "$SCRIPT_DIR/ioc/domain-blocklist.txt" 2>/dev/null | wc -l || true)
+    ioc_urls=$(cat "$SCRIPT_DIR/ioc/url-blocklist.txt" 2>/dev/null | wc -l || true)
 
     local clamav_size="0"
     if [[ -f "$SCRIPT_DIR/clamav/main.cvd" ]]; then
@@ -110,111 +106,64 @@ fi
 # ═══════════════════════════════════════════════════════
 #  HASHES
 # ═══════════════════════════════════════════════════════
+# abuse.ch exports need an Auth-Key (ABUSECH_AUTH_KEY, from the environment only).
+# URLs and minimum entry counts come from sync.conf; the defaults below match it.
 
 sync_hashes() {
     header "Syncing Hash Signatures"
 
-    local total=0
-
-    # --- MalwareBazaar ---
     if [[ "${MALWAREBAZAAR_ENABLED:-true}" == "true" ]]; then
         log "MalwareBazaar (SHA-256, last 48h)..."
-        local out="$SCRIPT_DIR/hashes/sha256/malwarebazaar.txt"
-        if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "https://bazaar.abuse.ch/export/txt/sha256/recent/" 2>/dev/null \
-            | grep -v '^#\|^$' | while read -r hash; do echo "$hash MalwareBazaar.Recent"; done > "$out.tmp"; then
-            local c; c=$(wc -l < "$out.tmp")
-            write_header "$out" "abuse.ch MalwareBazaar" "$c"
-            total=$((total + c))
-            ok "MalwareBazaar: $c hashes"
-        else
-            warn "MalwareBazaar: download failed"
-        fi
+        hash_feed MalwareBazaar "${MALWAREBAZAAR_URL:-https://bazaar.abuse.ch/export/txt/sha256/recent/}" auth \
+            extract_malwarebazaar "$SCRIPT_DIR/hashes/sha256/malwarebazaar.txt" "abuse.ch MalwareBazaar" \
+            "$RE_SHA256_LINE" "${MALWAREBAZAAR_MIN:-100}"
     fi
 
-    # --- URLhaus payloads ---
     if [[ "${URLHAUS_ENABLED:-true}" == "true" ]]; then
         log "URLhaus payload hashes..."
-        local out="$SCRIPT_DIR/hashes/sha256/urlhaus.txt"
-        if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "https://urlhaus.abuse.ch/downloads/payloads/" 2>/dev/null \
-            | grep -oP '"[a-f0-9]{64}"' | tr -d '"' | sort -u \
-            | while read -r hash; do echo "$hash URLhaus.Payload"; done > "$out.tmp"; then
-            local c; c=$(wc -l < "$out.tmp")
-            write_header "$out" "abuse.ch URLhaus" "$c"
-            total=$((total + c))
-            ok "URLhaus: $c hashes"
-        else
-            warn "URLhaus: download failed"
-        fi
+        hash_feed URLhaus "${URLHAUS_URL:-https://urlhaus.abuse.ch/downloads/payloads/}" auth \
+            extract_urlhaus "$SCRIPT_DIR/hashes/sha256/urlhaus.txt" "abuse.ch URLhaus" \
+            "$RE_SHA256_LINE" "${URLHAUS_MIN:-10}"
     fi
 
-    # --- Feodo Tracker ---
     if [[ "${FEODO_ENABLED:-true}" == "true" ]]; then
         log "Feodo Tracker (banking trojans)..."
-        local out="$SCRIPT_DIR/hashes/sha256/feodo.txt"
-        if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "https://feodotracker.abuse.ch/downloads/malware_hashes.csv" 2>/dev/null \
-            | grep -oP '[a-f0-9]{64}' | sort -u \
-            | while read -r hash; do echo "$hash Feodo.BankTrojan"; done > "$out.tmp"; then
-            local c; c=$(wc -l < "$out.tmp")
-            write_header "$out" "abuse.ch Feodo Tracker" "$c"
-            total=$((total + c))
-            ok "Feodo: $c hashes"
-        else
-            warn "Feodo: download failed"
-        fi
+        hash_feed Feodo "${FEODO_URL:-https://feodotracker.abuse.ch/downloads/malware_hashes.csv}" auth \
+            extract_feodo "$SCRIPT_DIR/hashes/sha256/feodo.txt" "abuse.ch Feodo Tracker" \
+            "$RE_SHA256_LINE" "${FEODO_MIN:-5}"
     fi
 
-    # --- ThreatFox ---
+    # The ThreatFox export used here is the MD5 export, so it goes to hashes/md5/.
     if [[ "${THREATFOX_ENABLED:-true}" == "true" ]]; then
-        log "ThreatFox IOC hashes..."
-        local out="$SCRIPT_DIR/hashes/sha256/threatfox.txt"
-        if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "https://threatfox.abuse.ch/export/json/md5/recent/" 2>/dev/null \
-            | grep -oP '"sha256_hash"\s*:\s*"([a-fA-F0-9]{64})"' | grep -oP '[a-fA-F0-9]{64}' | sort -u \
-            | while read -r hash; do echo "$hash ThreatFox.IOC"; done > "$out.tmp"; then
-            local c; c=$(wc -l < "$out.tmp")
-            write_header "$out" "abuse.ch ThreatFox" "$c"
-            total=$((total + c))
-            ok "ThreatFox: $c hashes"
-        else
-            warn "ThreatFox: download failed"
-        fi
+        log "ThreatFox IOC hashes (MD5)..."
+        hash_feed ThreatFox "${THREATFOX_URL:-https://threatfox.abuse.ch/export/json/md5/recent/}" auth \
+            extract_threatfox_md5 "$SCRIPT_DIR/hashes/md5/threatfox.txt" "abuse.ch ThreatFox" \
+            "$RE_MD5_LINE" "${THREATFOX_MIN:-50}"
     fi
 
-    # --- SSL Blacklist ---
-    if [[ "${SSLBL_ENABLED:-true}" == "true" ]]; then
-        log "SSL Blacklist..."
-        local out="$SCRIPT_DIR/hashes/sha256/sslbl.txt"
-        if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "https://sslbl.abuse.ch/blacklist/sslblacklist.csv" 2>/dev/null \
-            | grep -oP '[a-f0-9]{64}' | sort -u \
-            | while read -r hash; do echo "$hash SSLBL.MaliciousCert"; done > "$out.tmp"; then
-            local c; c=$(wc -l < "$out.tmp")
-            write_header "$out" "abuse.ch SSL Blacklist" "$c"
-            total=$((total + c))
-            ok "SSL Blacklist: $c hashes"
-        else
-            warn "SSL Blacklist: download failed"
-        fi
-    fi
-
-    # --- VirusShare (optional, large) ---
+    # --- VirusShare (optional, large): every list must validate or nothing is replaced ---
     if [[ "${VIRUSSHARE_ENABLED:-false}" == "true" ]]; then
         log "VirusShare MD5 lists (large download)..."
-        local out="$SCRIPT_DIR/hashes/md5/virusshare.txt"
-        local vs_total=0
+        local all="$WORK/VirusShare.norm" ok_all=true i raw
+        : > "$all"
         for i in $(seq "${VIRUSSHARE_LIST_START:-495}" "${VIRUSSHARE_LIST_END:-499}"); do
-            local url="https://virusshare.com/hashfiles/VirusShare_$(printf '%05d' "$i").md5"
-            if curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" "$url" 2>/dev/null \
-                | grep -v '^#' | grep -v '^$' >> "$out.tmp" 2>/dev/null; then
-                vs_total=$((vs_total + 1))
+            raw="$WORK/VirusShare_$i.raw"
+            if fetch_to "VirusShare_$i" "https://virusshare.com/hashfiles/VirusShare_$(printf '%05d' "$i").md5" "$raw" \
+                && reject_markup "VirusShare_$i" "$raw"; then
+                { grep -v '^#' "$raw" || true; } | tr -d '\r' | { grep -v '^$' || true; } | tr 'A-F' 'a-f' \
+                    | awk '{print $1 " VirusShare.MD5"}' > "$raw.norm"
+                if validate_lines "VirusShare_$i" "$raw.norm" "$RE_MD5_LINE" "${VIRUSSHARE_MIN:-1000}"; then
+                    cat "$raw.norm" >> "$all"
+                else
+                    ok_all=false
+                fi
+            else
+                ok_all=false
             fi
         done
-        if [[ -f "$out.tmp" ]]; then
-            local c; c=$(wc -l < "$out.tmp")
-            # Convert to our format
-            awk '{print $1" VirusShare.MD5"}' "$out.tmp" > "$out.tmp2"
-            mv "$out.tmp2" "$out.tmp"
-            write_header "$out" "VirusShare" "$c"
-            total=$((total + c))
-            ok "VirusShare: $c MD5 hashes ($vs_total lists)"
+        if [[ "$ok_all" == "true" ]]; then
+            install_hash_file "$SCRIPT_DIR/hashes/md5/virusshare.txt" "VirusShare" "$all"
+            ok "VirusShare: $(grep -c . "$all") MD5 hashes"
         fi
     fi
 
@@ -223,12 +172,8 @@ sync_hashes() {
     local prx_hashes="/opt/worker/task/prx-sd/signatures-db/hashes/sha256_blocklist.txt"
     if [[ -f "$prx_hashes" ]]; then
         cp "$prx_hashes" "$builtin"
-        local c; c=$(grep -cv '^#\|^$' "$builtin" 2>/dev/null || echo 0)
-        total=$((total + c))
-        ok "Built-in: $c hashes"
+        ok "Built-in: $(grep -cv '^#\|^$' "$builtin" || true) hashes"
     fi
-
-    stat "Total hash entries: $total"
 }
 
 # ═══════════════════════════════════════════════════════
@@ -239,25 +184,27 @@ sync_git_repo() {
     local name="$1" url="$2" target="$3" filter="${4:-}"
 
     log "Syncing $name..."
-    local tmp_dir="/tmp/prx-sd-sync-$$-$name"
-    rm -rf "$tmp_dir"
+    local tmp_dir err_file="$WORK/git-$name.err"
+    tmp_dir="$(mktemp -d "$WORK/clone.XXXXXX")"
 
-    if git clone --depth "$GIT_DEPTH" --single-branch -q "$url" "$tmp_dir" 2>/dev/null; then
-        mkdir -p "$target"
-        # Copy only .yar/.yara files
-        if [[ -n "$filter" ]]; then
-            find "$tmp_dir/$filter" \( -name "*.yar" -o -name "*.yara" \) -exec cp {} "$target/" \; 2>/dev/null
-        else
-            find "$tmp_dir" \( -name "*.yar" -o -name "*.yara" \) -exec cp {} "$target/" \; 2>/dev/null
-        fi
-        local count
-        count=$(find "$target" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
+    if ! GIT_TERMINAL_PROMPT=0 git clone --depth "$GIT_DEPTH" --single-branch -q "$url" "$tmp_dir/repo" 2>"$err_file"; then
+        feed_fail "$name" "git clone failed: $(head -c 200 "$err_file" | tr '\n' ' ')"
         rm -rf "$tmp_dir"
-        ok "$name: $count rule files"
-    else
-        warn "$name: git clone failed"
-        rm -rf "$tmp_dir"
+        return 0
     fi
+    local srcdir="$tmp_dir/repo"
+    [[ -n "$filter" ]] && srcdir="$srcdir/$filter"
+    local found
+    found=$(find "$srcdir" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
+    if [[ "$found" -lt 1 ]]; then
+        feed_fail "$name" "clone contains no .yar/.yara files"
+        rm -rf "$tmp_dir"
+        return 0
+    fi
+    mkdir -p "$target"
+    find "$srcdir" \( -name "*.yar" -o -name "*.yara" \) -exec cp {} "$target/" \;
+    ok "$name: $found rule files"
+    rm -rf "$tmp_dir"
 }
 
 sync_yara() {
@@ -322,107 +269,86 @@ sync_clamav() {
 
     local clamav_dir="$SCRIPT_DIR/clamav"
     local mirror="${CLAMAV_MIRROR:-https://database.clamav.net}"
+    mkdir -p "$clamav_dir"
 
+    local db tmp
     for db in main.cvd daily.cvd bytecode.cvd; do
         log "Downloading $db..."
-        if curl -sS --retry 3 --retry-delay 5 --max-time 300 -o "$clamav_dir/$db.tmp" "$mirror/$db" 2>/dev/null; then
-            # Verify it's a valid CVD (starts with ClamAV-)
-            if head -c 7 "$clamav_dir/$db.tmp" 2>/dev/null | grep -q "ClamAV"; then
-                mv "$clamav_dir/$db.tmp" "$clamav_dir/$db"
-                local size
-                size=$(du -h "$clamav_dir/$db" | awk '{print $1}')
-                ok "$db: $size"
-            else
-                rm -f "$clamav_dir/$db.tmp"
-                warn "$db: invalid file (not a ClamAV database)"
-            fi
-        else
-            rm -f "$clamav_dir/$db.tmp"
-            warn "$db: download failed"
+        tmp="$WORK/$db"
+        fetch_to "ClamAV/$db" "$mirror/$db" "$tmp" || continue
+        # A CVD starts with the 512-byte header "ClamAV-VDB:" and is much larger than that.
+        if [[ "$(head -c 11 "$tmp")" != "ClamAV-VDB:" ]] || [[ "$(wc -c < "$tmp")" -lt 1024 ]]; then
+            feed_fail "ClamAV/$db" "not a valid ClamAV database"
+            continue
         fi
+        mv "$tmp" "$clamav_dir/$db.new"
+        mv "$clamav_dir/$db.new" "$clamav_dir/$db"
+        ok "$db: $(du -h "$clamav_dir/$db" | awk '{print $1}')"
     done
 
     if [[ -f "$clamav_dir/main.cvd" ]]; then
-        local total_size
-        total_size=$(du -sh "$clamav_dir" | awk '{print $1}')
-        stat "ClamAV total: $total_size"
+        stat "ClamAV total: $(du -sh "$clamav_dir" | awk '{print $1}')"
     fi
 }
 
 # ═══════════════════════════════════════════════════════
 #  IOC FEEDS
 # ═══════════════════════════════════════════════════════
+# Each aggregate is rebuilt only when every enabled source for it validated;
+# otherwise the previous aggregate stays as it was.
+
+# finish_ioc LABEL OUT AGG ALLOK
+finish_ioc() {
+    local label="$1" out="$2" agg="$3" allok="$4" norm="$WORK/$label.sorted"
+    if [[ "$allok" != "true" ]]; then
+        warn "$label blocklist: a source failed, previous file kept"
+        return 0
+    fi
+    sort -u "$agg" | grep -v '^$' > "$norm" || true
+    if [[ ! -s "$norm" ]]; then
+        feed_fail "$label blocklist" "no sources enabled or no entries"
+        return 0
+    fi
+    publish_list "$out" "$norm"
+    ok "$label blocklist: $(grep -c . "$norm") unique entries"
+}
 
 sync_ioc() {
     header "Syncing IOC Feeds (IP/Domain/URL)"
 
-    local ioc_dir="$SCRIPT_DIR/ioc"
+    local ioc_dir="$SCRIPT_DIR/ioc" agg allok
 
-    # --- IP Blocklists ---
     log "Aggregating IP blocklists..."
-    > "$ioc_dir/ip-blocklist.txt.tmp"
-
+    agg="$WORK/ip.agg"; : > "$agg"; allok=true
     if [[ "${IPSUM_ENABLED:-true}" == "true" ]]; then
-        log "  IPsum (30+ aggregated sources)..."
-        curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" \
-            "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt" 2>/dev/null \
-            | grep -v '^#' | awk '{print $1}' >> "$ioc_dir/ip-blocklist.txt.tmp" || true
+        ioc_source IPsum "${IPSUM_URL:-https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt}" - \
+            extract_ipsum "$RE_IPV4_LINE" "${IPSUM_MIN:-1000}" "$agg" || allok=false
     fi
-
     if [[ "${FIREHOL_ENABLED:-true}" == "true" ]]; then
-        log "  FireHOL level1..."
-        curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" \
-            "https://iplists.firehol.org/files/firehol_level1.netset" 2>/dev/null \
-            | grep -v '^#' >> "$ioc_dir/ip-blocklist.txt.tmp" || true
+        ioc_source FireHOL "${FIREHOL_URL:-https://iplists.firehol.org/files/firehol_level1.netset}" - \
+            extract_netset "$RE_IPV4_LINE" "${FIREHOL_MIN:-100}" "$agg" || allok=false
     fi
-
     if [[ "${ET_COMPROMISED_ENABLED:-true}" == "true" ]]; then
-        log "  Emerging Threats compromised IPs..."
-        curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" \
-            "https://rules.emergingthreats.net/blockrules/compromised-ips.txt" 2>/dev/null \
-            | grep -v '^#' >> "$ioc_dir/ip-blocklist.txt.tmp" || true
+        ioc_source ET-compromised "${ET_COMPROMISED_URL:-https://rules.emergingthreats.net/blockrules/compromised-ips.txt}" - \
+            extract_netset "$RE_IPV4_LINE" "${ET_COMPROMISED_MIN:-50}" "$agg" || allok=false
     fi
+    finish_ioc IP "$ioc_dir/ip-blocklist.txt" "$agg" "$allok"
 
-    # Deduplicate and sort
-    sort -u "$ioc_dir/ip-blocklist.txt.tmp" | grep -v '^$' > "$ioc_dir/ip-blocklist.txt"
-    rm -f "$ioc_dir/ip-blocklist.txt.tmp"
-    local ip_count
-    ip_count=$(wc -l < "$ioc_dir/ip-blocklist.txt")
-    ok "IP blocklist: $ip_count unique IPs"
-
-    # --- Domain Blocklists ---
     log "Aggregating domain blocklists..."
-    > "$ioc_dir/domain-blocklist.txt.tmp"
-
+    agg="$WORK/domain.agg"; : > "$agg"; allok=true
     if [[ "${SANS_ENABLED:-true}" == "true" ]]; then
-        log "  SANS suspicious domains..."
-        curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" \
-            "https://isc.sans.edu/feeds/suspiciousdomains_High.txt" 2>/dev/null \
-            | grep -v '^#\|^$\|Site' >> "$ioc_dir/domain-blocklist.txt.tmp" || true
+        ioc_source SANS "${SANS_URL:-https://isc.sans.edu/feeds/suspiciousdomains_High.txt}" - \
+            extract_domains "$RE_DOMAIN_LINE" "${SANS_MIN:-10}" "$agg" || allok=false
     fi
+    finish_ioc Domain "$ioc_dir/domain-blocklist.txt" "$agg" "$allok"
 
-    sort -u "$ioc_dir/domain-blocklist.txt.tmp" | grep -v '^$' > "$ioc_dir/domain-blocklist.txt"
-    rm -f "$ioc_dir/domain-blocklist.txt.tmp"
-    local domain_count
-    domain_count=$(wc -l < "$ioc_dir/domain-blocklist.txt")
-    ok "Domain blocklist: $domain_count unique domains"
-
-    # --- URL Blocklists ---
     log "Aggregating URL blocklists..."
-    > "$ioc_dir/url-blocklist.txt.tmp"
-
+    agg="$WORK/url.agg"; : > "$agg"; allok=true
     if [[ "${URLHAUS_URLS_ENABLED:-true}" == "true" ]]; then
-        log "  URLhaus malicious URLs..."
-        curl -sS --retry 3 --retry-delay 5 --max-time "$DOWNLOAD_TIMEOUT" \
-            "https://urlhaus.abuse.ch/downloads/text_recent/" 2>/dev/null \
-            | grep -v '^#\|^$' >> "$ioc_dir/url-blocklist.txt.tmp" || true
+        ioc_source URLhaus-URLs "${URLHAUS_URLS_URL:-https://urlhaus.abuse.ch/downloads/text_recent/}" auth \
+            extract_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" || allok=false
     fi
-
-    sort -u "$ioc_dir/url-blocklist.txt.tmp" | grep -v '^$' > "$ioc_dir/url-blocklist.txt"
-    rm -f "$ioc_dir/url-blocklist.txt.tmp"
-    local url_count
-    url_count=$(wc -l < "$ioc_dir/url-blocklist.txt")
-    ok "URL blocklist: $url_count unique URLs"
+    finish_ioc URL "$ioc_dir/url-blocklist.txt" "$agg" "$allok"
 }
 
 # ═══════════════════════════════════════════════════════
@@ -448,4 +374,9 @@ esac
 echo ""
 show_stats
 echo ""
+
+if [[ ${#FAILED_FEEDS[@]} -gt 0 ]]; then
+    err "Sync finished with ${#FAILED_FEEDS[@]} failed feed(s): ${FAILED_FEEDS[*]}"
+    exit 1
+fi
 ok "Sync complete!"

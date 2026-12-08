@@ -27,10 +27,18 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get install -y curl git
 
+      # The Auth-Key is passed to this step only. sync.sh never prints it and hands it
+      # to curl on stdin. The step does not stop the job: feeds that validated are still
+      # committed, and the job is failed after the push (last step).
       - name: Run sync
+        id: sync
+        continue-on-error: true
+        env:
+          ABUSECH_AUTH_KEY: ${{ secrets.ABUSECH_AUTH_KEY }}
+          SYNC_CATEGORY: ${{ github.event.inputs.category || 'all' }}
         run: |
           chmod +x sync.sh
-          ./sync.sh --category ${{ github.event.inputs.category || 'all' }}
+          ./sync.sh --category "$SYNC_CATEGORY"
 
       - name: Show stats
         run: ./sync.sh --stats
@@ -38,7 +46,7 @@ jobs:
       - name: Commit and push
         run: |
           git config user.name "PRX-SD Bot"
-          git config user.email "bot@prx-sd.dev"
+          git config user.email "info@sylvode.org"
           git add -A
           # Only commit if there are changes
           if git diff --staged --quiet; then
@@ -53,3 +61,9 @@ jobs:
             YARA files: $YARA_COUNT"
             git push
           fi
+
+      - name: Fail when a feed failed
+        if: steps.sync.outcome == 'failure'
+        run: |
+          echo "::error::sync.sh reported failed feeds (previous data kept for those); see the Run sync step"
+          exit 1
