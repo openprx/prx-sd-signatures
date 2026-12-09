@@ -52,7 +52,7 @@
                     </svg> Podcasts
                     </svg> Tools
                     </svg>Contact Us
-                    <div style="background: black; color: white;">Threat Level: <a href="/infocon.html" style="text-transform: capitalize; color: green">green</a></div>
+                    <div style="background: black; color: white;">Threat Level: <a href="/infocon.html" style="text-transform: capitalize; color: yellow">yellow</a></div>
                     <li class="first"><a href="/howto.html">DShield Sensor</a></li>
                     <li><a href="/about.html">About Us</a></li>
                     <li><a href="/api">API</a></li>
@@ -130,7 +130,7 @@
         <div class="isc-signin">
         <div class="questions-sidebar">
         <h1>
-        <p>This site is powered by <a href="/contact.html">your submissions</a>, so tell us <a href="/howto.html">what you see happening</a></p>
+        <p>Learn <a href="/about.html">about the Internet Storm Center</a> and our <a href="/handler_list.html">volunteer InfoSec handlers</a></p>
         <span class="bar" aria-hidden="true"></span>
         <ul>
         help in debugging.
@@ -182,7 +182,7 @@
 <!-- end Slack -->
 <!-- end mastodon -->
 <!-- social media links -->
-<!-- this is not the comment you are looking for 5dfc40afb1497f08e -->
+<!-- this is not the comment you are looking for 83c0aa9fb1cbf43f10 -->
 <!doctype html><html lang="en"><head><title>ERROR - SANS Internet Storm Center</title>
 </a>
 </body></html>
