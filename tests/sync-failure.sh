@@ -45,14 +45,16 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$SCRATCH/gitconfig"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
-# Shims in front of PATH for every sync.sh run: they record the environment that git and
-# curl inherit, then run the real tool. The key must never be in that environment.
+# Shims in front of PATH for every sync.sh run: they record the environment and the
+# arguments that git and curl get, then run the real tool. The key must never be in
+# either (it reaches curl only on stdin).
 mkdir -p "$SHIM" "$ENVDUMP"
 for tool in git curl; do
     real="$(command -v "$tool")"
     cat > "$SHIM/$tool" <<SH
 #!/bin/sh
 env > "$ENVDUMP/$tool.\$\$"
+printf 'ARG %s\\n' "\$@" >> "$ENVDUMP/$tool.\$\$"
 exec "$real" "\$@"
 SH
     chmod +x "$SHIM/$tool"
@@ -78,7 +80,6 @@ new_case() {
     cat > "$d/sync.conf" <<'CONF'
 MALWAREBAZAAR_ENABLED=false
 URLHAUS_ENABLED=false
-FEODO_ENABLED=false
 THREATFOX_ENABLED=false
 VIRUSSHARE_ENABLED=false
 ICEWATER_ENABLED=false
@@ -182,6 +183,94 @@ check "redirect: exits 3" rc_is redirect 3
 check "redirect: previous file byte-identical" same_file "$(mb redirect)" "$SCRATCH/redirect/previous.txt"
 check "redirect: target of a redirect on an authenticated request never contacted" not_contacted /redirect-target
 
+# Key in the URL path ({AUTH_KEY}), as the abuse.ch file exports take it.
+hash_case mbpath '/mb/v2/files/exports/{AUTH_KEY}/recent.csv'
+check "key in path: exits 0" rc_is mbpath 0
+check "key in path: 200 entries" lines_are "$(mb mbpath)" 200
+check "key in path: only valid lines written" all_lines_match "$(mb mbpath)" "$SHA_RE"
+check "key in path: server saw the key in the path" grep -qxF '/mb/v2/files/exports/<KEY>/recent.csv' "$HITS"
+
+hash_case mbpathwrong '/mb/v2/files/exports/{AUTH_KEY}/recent.csv' ABUSECH_AUTH_KEY=WRONGkey
+check "key in path, wrong key (401): exits 3" rc_is mbpathwrong 3
+check "key in path, wrong key: previous file byte-identical" same_file "$(mb mbpathwrong)" "$SCRATCH/mbpathwrong/previous.txt"
+
+for k in slash:../x dots:..; do
+    hash_case "mbpathbadkey${k%%:*}" '/mb/v2/files/exports/{AUTH_KEY}/recent.csv' "ABUSECH_AUTH_KEY=${k#*:}"
+    check "key in path, key '${k#*:}': exits 3" rc_is "mbpathbadkey${k%%:*}" 3
+    check "key in path, key '${k#*:}': previous file byte-identical" \
+        same_file "$(mb "mbpathbadkey${k%%:*}")" "$SCRATCH/mbpathbadkey${k%%:*}/previous.txt"
+    check "key in path, key '${k#*:}': nothing requested" not_contacted "/mb/v2/files/exports/${k#*:}/recent.csv"
+done
+
+# Under "bash -x" the key must not be traced.
+hash_case mbxtrace '/mb/v2/files/exports/{AUTH_KEY}/recent.csv'
+env -u GITHUB_ACTIONS -u SYNC_ALLOW_SHRINK PATH="$SHIM:$PATH" SYNC_ALLOW_LOOPBACK_HTTP=1 \
+    ABUSECH_AUTH_KEY="$FAKE_KEY" bash -x "$SCRATCH/mbxtrace/sync.sh" --category hashes > "$SCRATCH/mbxtrace/xtrace.log" 2>&1
+check "xtrace: run succeeded" grep -qF 'MalwareBazaar: 200 entries' "$SCRATCH/mbxtrace/xtrace.log"
+check "xtrace: trace was on" grep -qF '+ hash_feed MalwareBazaar' "$SCRATCH/mbxtrace/xtrace.log"
+check "xtrace: key not in the trace" tree_lacks_text "$SCRATCH/mbxtrace" "$FAKE_KEY"
+
+# curl's error output is shown with the key redacted. A fake curl prints its stdin
+# config (which holds the key) to stderr and fails.
+mkdir -p "$SCRATCH/redact-shim"
+printf '#!/bin/sh\ncat >&2\nexit 22\n' > "$SCRATCH/redact-shim/curl"
+chmod +x "$SCRATCH/redact-shim/curl"
+hash_case mbredact '/mb/v2/files/exports/{AUTH_KEY}/recent.csv' \
+    PATH="$SCRATCH/redact-shim:$SHIM:$PATH"
+check "redaction: exits 3" rc_is mbredact 3
+check "redaction: curl's error text shown" grep -qF 'url = "http://127.0.0.1' "$SCRATCH/mbredact/out.log"
+check "redaction: key replaced by ***" grep -qF '/v2/files/exports/***/recent.csv' "$SCRATCH/mbredact/out.log"
+
+# A URL with the placeholder on a feed that is not authenticated is refused.
+new_case plainplaceholder
+conf plainplaceholder IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/mb/v2/files/exports/{AUTH_KEY}/recent.csv\"" IPSUM_MIN=1
+echo "1.1.1.1" > "$SCRATCH/plainplaceholder/ioc/ip-blocklist.txt"
+run_sync plainplaceholder -- --category ioc
+check "placeholder on an unauthenticated feed: exits 3" rc_is plainplaceholder 3
+check "placeholder on an unauthenticated feed: never requested" not_contacted '/mb/v2/files/exports/{AUTH_KEY}/recent.csv'
+
+# URLhaus payload hashes: query API with the Auth-Key header, JSON.
+new_case urlhaus
+conf urlhaus URLHAUS_ENABLED=true "URLHAUS_URL=\"$BASE/urlhaus/v1/payloads/recent/\"" URLHAUS_MIN=10
+run_sync urlhaus -- --category hashes
+check "URLhaus payloads (header): exits 0" rc_is urlhaus 0
+check "URLhaus payloads: 30 SHA-256 entries" lines_are "$SCRATCH/urlhaus/hashes/sha256/urlhaus.txt" 30
+check "URLhaus payloads: only valid lines" all_lines_match "$SCRATCH/urlhaus/hashes/sha256/urlhaus.txt" "$SHA_RE"
+
+# ThreatFox: zipped CSV export, key in path, only md5_hash rows, lower-cased.
+MD5_RE='^[0-9a-f]{32} [A-Za-z0-9._-]+$'
+tf_case() {
+    local name="$1"; shift
+    new_case "$name"
+    conf "$name" THREATFOX_ENABLED=true "THREATFOX_URL=\"$BASE/threatfox/v2/files/exports/{AUTH_KEY}/full.csv.zip\"" \
+        THREATFOX_MIN=50 "$@"
+    printf '# Source: previous\n%032x Prev\n' 1 > "$SCRATCH/$name/hashes/md5/threatfox.txt"
+    cp "$SCRATCH/$name/hashes/md5/threatfox.txt" "$SCRATCH/$name/previous.txt"
+    run_sync "$name" -- --category hashes
+}
+tf_case threatfox
+tfl() { echo "$SCRATCH/$1/hashes/md5/threatfox.txt"; }
+check "ThreatFox zip export: exits 0" rc_is threatfox 0
+check "ThreatFox: 60 MD5 entries (SHA-256 and domain rows left out)" lines_are "$(tfl threatfox)" 60
+check "ThreatFox: every line a lower-case MD5 entry" all_lines_match "$(tfl threatfox)" "$MD5_RE"
+check "ThreatFox: upper-case IOC value lower-cased" has_line "$(tfl threatfox)" "$(printf '%032x' 7001) ThreatFox.IOC"
+check "ThreatFox: no temp files left in hashes/" no_leftovers "$SCRATCH/threatfox/hashes"
+tf_case threatfoxcap UNZIP_MAX_BYTES=1000
+check "ThreatFox zip over UNZIP_MAX_BYTES: exits 3" rc_is threatfoxcap 3
+check "ThreatFox zip over the cap: previous file byte-identical" same_file "$(tfl threatfoxcap)" "$SCRATCH/threatfoxcap/previous.txt"
+
+# Previous data that is not valid feed data is removed instead of kept.
+new_case purgehash
+conf purgehash MALWAREBAZAAR_ENABLED=true "MALWAREBAZAAR_URL=\"$BASE/gone\"" MALWAREBAZAAR_MIN=100
+printf '# Source: abuse.ch MalwareBazaar\n# Count: 2\n410 Gone: legacy exports. MalwareBazaar.Recent\nhttps://bazaar.abuse.ch/export/ MalwareBazaar.Recent\n' \
+    > "$(mb purgehash)"
+printf '# Source: previous\n%032x Prev\n' 1 > "$SCRATCH/purgehash/hashes/md5/threatfox.txt"
+cp "$SCRATCH/purgehash/hashes/md5/threatfox.txt" "$SCRATCH/purgehash/threatfox-previous.txt"
+run_sync purgehash -- --category hashes
+check "purge: failed feed still reported (exit 3)" rc_is purgehash 3
+check "purge: invalid previous hash file removed" test ! -e "$(mb purgehash)"
+check "purge: valid file of a disabled feed kept" same_file "$SCRATCH/purgehash/hashes/md5/threatfox.txt" "$SCRATCH/purgehash/threatfox-previous.txt"
+
 # Shrink guard: previous file has 500 entries, the feed 200 (40 %, below 50 %).
 for name in shrink shrinkok; do
     new_case "$name"
@@ -216,7 +305,7 @@ ipl() { echo "$SCRATCH/$1/ioc/ip-blocklist.txt"; }
 ioc_case iocgood IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20 \
     FIREHOL_ENABLED=true "FIREHOL_URL=\"$BASE/ip/netset\"" FIREHOL_MIN=10 \
     SANS_ENABLED=true "SANS_URL=\"$BASE/domains\"" SANS_MIN=5 \
-    URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/auth/urls\"" URLHAUS_URLS_MIN=50
+    URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/urlhaus/v2/files/exports/{AUTH_KEY}/recent.csv\"" URLHAUS_URLS_MIN=50
 run_sync iocgood -- --category ioc
 check "ioc good: exits 0" rc_is iocgood 0
 check "ioc good: IP list rebuilt with 42 public entries" lines_are "$(ipl iocgood)" 42
@@ -227,7 +316,20 @@ for e in 10.1.2.3 192.168.1.1 127.0.0.1 0.0.0.0/8 0.0.0.0/0 224.0.0.0/3 172.0.0.
     check "ioc good: reserved or private entry $e dropped" lacks_line "$(ipl iocgood)" "$e"
 done
 check "ioc good: domain list rebuilt (20)" lines_are "$SCRATCH/iocgood/ioc/domain-blocklist.txt" 20
-check "ioc good: URL list rebuilt with the Auth-Key (60)" lines_are "$SCRATCH/iocgood/ioc/url-blocklist.txt" 60
+check "ioc good: URL list rebuilt from the CSV export, key in path (60)" lines_are "$SCRATCH/iocgood/ioc/url-blocklist.txt" 60
+check "ioc good: URL list holds the URL field only" has_line "$SCRATCH/iocgood/ioc/url-blocklist.txt" "http://bad7.example.net/payload.exe"
+check "ioc good: urlhaus_link field not taken" lacks_line "$SCRATCH/iocgood/ioc/url-blocklist.txt" "https://urlhaus.abuse.ch/url/7/"
+check "ioc good: every URL line valid" all_lines_match "$SCRATCH/iocgood/ioc/url-blocklist.txt" '^https?://[^[:space:]]+$'
+
+# Invalid previous lists are removed, valid ones kept, even when no source is enabled.
+ioc_case iocpurge
+printf '<!doctype html><html><head><title>ERROR</title>\n</head></html>\n' > "$SCRATCH/iocpurge/ioc/domain-blocklist.txt"
+printf '410 Gone: legacy URLhaus file exports\nhttps://urlhaus.abuse.ch/api/\n' > "$SCRATCH/iocpurge/ioc/url-blocklist.txt"
+run_sync iocpurge -- --category ioc
+check "ioc purge: exits 0" rc_is iocpurge 0
+check "ioc purge: HTML domain list removed" test ! -e "$SCRATCH/iocpurge/ioc/domain-blocklist.txt"
+check "ioc purge: error-text URL list removed" test ! -e "$SCRATCH/iocpurge/ioc/url-blocklist.txt"
+check "ioc purge: valid IP list kept" same_file "$(ipl iocpurge)" "$SCRATCH/iocpurge/previous/ip-blocklist.txt"
 
 # One valid and one invalid source for the same aggregate: the aggregate is not rebuilt.
 ioc_case iocmixed IPSUM_ENABLED=true "IPSUM_URL=\"$BASE/ip/ipsum\"" IPSUM_MIN=20 \
@@ -241,7 +343,7 @@ run_sync iocwide -- --category ioc
 check "ioc prefix shorter than /8: exits 3" rc_is iocwide 3
 check "ioc prefix shorter than /8: IP list byte-identical" same_file "$(ipl iocwide)" "$SCRATCH/iocwide/previous/ip-blocklist.txt"
 
-ioc_case iocwrongkey URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/auth/urls\"" URLHAUS_URLS_MIN=50
+ioc_case iocwrongkey URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/urlhaus/v2/files/exports/{AUTH_KEY}/recent.csv\"" URLHAUS_URLS_MIN=50
 run_sync iocwrongkey ABUSECH_AUTH_KEY=WRONGkey -- --category ioc
 check "ioc wrong key: exits 3" rc_is iocwrongkey 3
 check "ioc wrong key: URL list byte-identical" same_file "$SCRATCH/iocwrongkey/ioc/url-blocklist.txt" "$SCRATCH/iocwrongkey/previous/url-blocklist.txt"
@@ -297,11 +399,12 @@ printf '// %s\nrule outside { condition: false }\n' "$MARKER" > "$SCRATCH/outsid
 # Good repository: nested folders, an identical duplicate, non-rule files.
 r="$SCRATCH/repos/good"; mkdir -p "$r/rules/sub/dup"
 rule a > "$r/rules/a.yar"; rule b > "$r/rules/sub/b.yara"; rule a > "$r/rules/sub/dup/a.yar"
-echo readme > "$r/README.md"
+rule c > "$r/rules/c.rule"
+echo readme > "$r/README.md"; echo notes > "$r/rules/notes.txt"
 yara_case yaragood "$(make_repo good)" ICEWATER
 check "yara good: exits 0" rc_is yaragood 0
 check "yara good: source replaced as a whole (rule deleted upstream removed)" \
-    listing_is "$SCRATCH/yaragood/yara/icewater" "./a.yar ./b.yara "
+    listing_is "$SCRATCH/yaragood/yara/icewater" "./a.yar ./b.yara ./c.rule "
 check "yara good: no staging leftovers" no_leftovers "$SCRATCH/yaragood/yara"
 
 # Hostile repository: symlinks to the process environment, to the clone's .git/config
@@ -405,7 +508,8 @@ check "yara in GitHub Actions without the secret: exits 0" rc_is yaraguardok 0
 
 dumps_exist() { [[ -n "$(find "$ENVDUMP" -name 'git.*')" && -n "$(find "$ENVDUMP" -name 'curl.*')" ]]; }
 check "git and curl were run through the environment shims" dumps_exist
-check "key not in the environment of any git or curl child process" tree_lacks_text "$ENVDUMP" "$FAKE_KEY"
+check "curl arguments were recorded" grep -rqF 'ARG --config' "$ENVDUMP"
+check "key not in the environment or arguments of any git or curl child process" tree_lacks_text "$ENVDUMP" "$FAKE_KEY"
 check "auth key never printed or written" tree_lacks_text "$SCRATCH" "$FAKE_KEY"
 check "no leftover temp or staging files" no_leftovers "$SCRATCH"
 no_error_text() { ! grep -rli -E "410 gone|auth-key|<html" "$SCRATCH"/*/hashes "$SCRATCH"/*/ioc > /dev/null; }

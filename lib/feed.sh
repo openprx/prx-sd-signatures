@@ -13,11 +13,20 @@
 # previous file untouched. sync.sh exits with EXIT_FEEDS_FAILED at the end when
 # FAILED_FEEDS is not empty.
 #
-# Required from the caller: log/ok/warn/err functions, WORK (a private directory),
-# DOWNLOAD_TIMEOUT, TIMESTAMP, SYNC_ABUSECH_KEY (unexported copy of the Auth-Key),
-# and LC_ALL=C so that patterns do not depend on the locale.
+# Required from the caller: log/ok/warn/err functions, xtrace_off/xtrace_restore,
+# WORK (a private directory), DOWNLOAD_TIMEOUT, TIMESTAMP, SYNC_ABUSECH_KEY (unexported
+# copy of the Auth-Key), and LC_ALL=C so that patterns do not depend on the locale.
+# Optional: UNZIP_MAX_BYTES, SCRIPT_DIR (used to shorten paths in messages).
 
 FAILED_FEEDS=()
+
+# abuse.ch has two ways to take the Auth-Key (see the per-feed sources in sync.conf):
+#   - the query APIs (e.g. urlhaus-api.abuse.ch/v1/...) take it in the "Auth-Key" HTTP
+#     header;
+#   - the file exports (<service>-api.abuse.ch/v2/files/exports/<KEY>/<file>) take it in
+#     the URL path. A feed URL that contains this placeholder gets the key substituted
+#     there instead of the header.
+ABUSECH_KEY_PLACEHOLDER='{AUTH_KEY}'
 
 # Line formats. sync.sh, which sources this file, uses all of them.
 # IPv4: every octet 0-255, optional prefix /8 to /32. Reserved and private ranges are
@@ -39,10 +48,13 @@ feed_fail() {
 # fetch_to NAME URL DEST [auth]
 # Downloads URL to DEST. Fails closed: any HTTP error status, transport error or
 # timeout is a failure and leaves no DEST. With "auth" the abuse.ch Auth-Key from
-# $SYNC_ABUSECH_KEY is sent. The key goes to curl on stdin as a config file, so it
-# never appears in argv, the environment of child processes, the process list or the
-# log, and redirects are not followed on authenticated requests so the header cannot
-# reach another host.
+# $SYNC_ABUSECH_KEY is sent: in the URL path when URL contains
+# $ABUSECH_KEY_PLACEHOLDER, otherwise as the Auth-Key header. Either way the key only
+# reaches curl on stdin as a config file ("url = ..." or "header = ..."), so it never
+# appears in argv, the environment of child processes, the process list or the log.
+# Key handling runs with xtrace off, curl's error text is redacted before it is shown,
+# and no message names the URL. Redirects are not followed on authenticated requests,
+# so the key cannot reach another host.
 fetch_to() {
     local name="$1" url="$2" dest="$3" auth="${4:-}"
     local proto='=https'
@@ -50,23 +62,42 @@ fetch_to() {
     if [[ "${SYNC_ALLOW_LOOPBACK_HTTP:-}" == "1" && "$url" == http://127.0.0.1:* ]]; then
         proto='=http,https'
     fi
-    local -a args=(--fail --show-error --silent --proto "$proto" --retry 3 --retry-delay 5
-        --max-time "${DOWNLOAD_TIMEOUT:-120}" --output "$dest")
-    local rc=0
-    rm -f "$dest"
-    if [[ "$auth" == "auth" ]]; then
-        if [[ -z "${SYNC_ABUSECH_KEY:-}" ]]; then
-            feed_fail "$name" "ABUSECH_AUTH_KEY is not set"
-            return 1
-        fi
-        if [[ ! "$SYNC_ABUSECH_KEY" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            feed_fail "$name" "ABUSECH_AUTH_KEY has an unexpected format"
-            return 1
-        fi
-        printf 'header = "Auth-Key: %s"\n' "$SYNC_ABUSECH_KEY" | curl "${args[@]}" --config - "$url" || rc=$?
-    else
-        curl "${args[@]}" --location --proto-redir '=https' "$url" || rc=$?
+    if [[ ! "$url" =~ ^https?://[^[:space:]\"\\]+$ ]]; then
+        feed_fail "$name" "configured URL is not a plain http(s) URL"
+        return 1
     fi
+    # --globoff: "{}" and "[]" in a URL are literal characters, never curl URL globbing.
+    local -a args=(--fail --show-error --silent --globoff --proto "$proto" --retry 3 --retry-delay 5
+        --max-time "${DOWNLOAD_TIMEOUT:-120}" --output "$dest")
+    local rc=0 errf="$WORK/curl.err" why=""
+    rm -f "$dest" "$errf"
+    if [[ "$auth" == "auth" ]]; then
+        xtrace_off
+        if [[ -z "${SYNC_ABUSECH_KEY:-}" ]]; then
+            why="ABUSECH_AUTH_KEY is not set"
+        elif [[ ! "$SYNC_ABUSECH_KEY" =~ ^[A-Za-z0-9._-]+$ || "$SYNC_ABUSECH_KEY" =~ ^\.+$ ]]; then
+            # The key goes into a URL path segment and a quoted curl config string, where
+            # '/', quotes, backslashes, spaces or a "." / ".." segment would change meaning.
+            why="ABUSECH_AUTH_KEY has an unexpected format"
+        elif [[ "$url" == *"$ABUSECH_KEY_PLACEHOLDER"* ]]; then
+            printf 'url = "%s"\n' "${url//"$ABUSECH_KEY_PLACEHOLDER"/$SYNC_ABUSECH_KEY}" \
+                | curl "${args[@]}" --config - 2> "$errf" || rc=$?
+        else
+            printf 'header = "Auth-Key: %s"\n' "$SYNC_ABUSECH_KEY" \
+                | curl "${args[@]}" --config - "$url" 2> "$errf" || rc=$?
+        fi
+        xtrace_restore
+        if [[ -n "$why" ]]; then
+            feed_fail "$name" "$why"
+            return 1
+        fi
+    elif [[ "$url" == *"$ABUSECH_KEY_PLACEHOLDER"* ]]; then
+        feed_fail "$name" "URL needs the Auth-Key but the feed is not authenticated"
+        return 1
+    else
+        curl "${args[@]}" --location --proto-redir '=https' "$url" 2> "$errf" || rc=$?
+    fi
+    show_curl_errors "$errf"
     if [[ $rc -ne 0 ]]; then
         rm -f "$dest"
         feed_fail "$name" "download failed (curl exit $rc)"
@@ -75,8 +106,54 @@ fetch_to() {
     return 0
 }
 
+# show_curl_errors FILE: prints curl's stderr with the Auth-Key replaced by "***". Some
+# curl errors (a malformed URL, for one) print the whole URL, which for the file exports
+# holds the key.
+show_curl_errors() {
+    local file="$1" line
+    [[ -s "$file" ]] || { rm -f "$file"; return 0; }
+    xtrace_off
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -n "${SYNC_ABUSECH_KEY:-}" ]]; then
+            line="${line//"$SYNC_ABUSECH_KEY"/***}"
+        fi
+        printf '%s\n' "$line" >&2
+    done < "$file"
+    xtrace_restore
+    rm -f "$file"
+}
+
+# unpack_if_zip NAME FILE: when FILE is a zip archive (the abuse.ch "full" exports are),
+# replaces it with the concatenated content of its members. The output is capped at
+# UNZIP_MAX_BYTES (default 512 MiB), so a hostile archive cannot fill the disk.
+unpack_if_zip() {
+    local name="$1" file="$2" max="${UNZIP_MAX_BYTES:-536870912}" size
+    if [[ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" != "504b0304" ]]; then
+        return 0
+    fi
+    if ! command -v unzip > /dev/null 2>&1; then
+        feed_fail "$name" "download is a zip archive and unzip is not installed"
+        return 1
+    fi
+    # unzip ends with SIGPIPE when head stops at the cap, which fails the pipeline.
+    if ! unzip -p "$file" 2> /dev/null | head -c $((max + 1)) > "$file.unzipped"; then
+        rm -f "$file.unzipped"
+        feed_fail "$name" "zip archive could not be extracted or is larger than $max bytes"
+        return 1
+    fi
+    size=$(wc -c < "$file.unzipped" | tr -d ' ')
+    if [[ "$size" -gt "$max" ]]; then
+        rm -f "$file.unzipped"
+        feed_fail "$name" "zip archive content is larger than $max bytes"
+        return 1
+    fi
+    mv "$file.unzipped" "$file"
+}
+
 # reject_markup NAME FILE: empty files, NUL bytes, HTML and known error text are not
-# feed content.
+# feed content. Error pages are short and served instead of the data, so the text check
+# looks at the first 4 KiB of non-comment lines only; a URL deep in a large list that
+# happens to contain "auth-key" does not fail the whole feed.
 reject_markup() {
     local name="$1" file="$2" size stripped
     if [[ ! -s "$file" ]]; then
@@ -89,7 +166,7 @@ reject_markup() {
         feed_fail "$name" "downloaded file contains NUL bytes"
         return 1
     fi
-    if grep -aqiE '<html|<!doctype|<body|410 gone|auth-key' "$file"; then
+    if { grep -av '^#' "$file" || true; } | head -c 4096 | grep -aqiE '<html|<!doctype|<body|410 gone|auth-key'; then
         feed_fail "$name" "downloaded content looks like an error or HTML page"
         return 1
     fi
@@ -112,6 +189,29 @@ validate_lines() {
         return 1
     fi
     return 0
+}
+
+# data_file_ok FILE REGEX: true when FILE is absent, or has no NUL byte and every line
+# that is neither empty nor a # comment matches REGEX (the format the feed publishes).
+data_file_ok() {
+    local file="$1" regex="$2" size stripped bad
+    [[ -f "$file" ]] || return 0
+    size=$(wc -c < "$file")
+    stripped=$(tr -d '\000' < "$file" | wc -c)
+    [[ "$size" -eq "$stripped" ]] || return 1
+    bad=$({ grep -av '^#' "$file" || true; } | { grep -av '^$' || true; } | grep -acvE "$regex" || true)
+    [[ "$bad" -eq 0 ]]
+}
+
+# purge_invalid FILE REGEX: removes a published file that fails data_file_ok, so that
+# "previous data kept" can never keep an error page or other invalid content. sync.sh
+# runs it on every published hash and IOC file before the feeds, whether the feed is
+# enabled or not.
+purge_invalid() {
+    if ! data_file_ok "$1" "$2"; then
+        warn "${1#"${SCRIPT_DIR:-}"/}: published file holds lines that are not valid feed data, removed"
+        rm -f -- "$1"
+    fi
 }
 
 # count_entries FILE: number of non-empty lines that are not comments (0 if FILE is absent).
@@ -171,6 +271,7 @@ hash_feed() {
     local raw="$WORK/$name.raw" norm="$WORK/$name.norm"
     [[ "$auth" == "-" ]] && auth=""
     fetch_to "$name" "$url" "$raw" "$auth" || return 0
+    unpack_if_zip "$name" "$raw" || return 0
     reject_markup "$name" "$raw" || return 0
     if ! "$extract" < "$raw" > "$norm"; then
         feed_fail "$name" "extraction failed"
@@ -184,21 +285,39 @@ hash_feed() {
 
 # Extractors: raw feed on stdin, normalised lines on stdout. They never fail on an
 # empty match; the minimum count in validate_lines catches that.
+#
+# The abuse.ch CSV exports quote every field and separate fields with "," or ", ";
+# header and trailer lines start with "#".
+
+# MalwareBazaar recent.csv: first_seen_utc, sha256_hash, md5_hash, ... The SHA-256 is
+# the second field. A data line that does not parse is passed on as it is, so
+# validate_lines rejects the feed (a changed format fails closed).
 extract_malwarebazaar() {
     tr -d '\r' | { grep -av '^#' || true; } | { grep -av '^$' || true; } \
+        | sed -E 's/^"[^"]*", ?"([^"]*)", ?".*$/\1/' \
         | awk '{print $1 " MalwareBazaar.Recent"}'
 }
+# URLhaus /v1/payloads/recent/ (JSON): every "sha256_hash" value. Only whole quoted
+# 64-hex strings match, not the hash inside the "urlhaus_download" URL.
 extract_urlhaus() {
     { grep -aoE '"[a-fA-F0-9]{64}"' || true; } | tr -d '"' | tr 'A-F' 'a-f' | sort -u \
         | awk '{print $1 " URLhaus.Payload"}'
 }
-extract_feodo() {
-    { grep -aoE '[a-fA-F0-9]{64}' || true; } | tr 'A-F' 'a-f' | sort -u \
-        | awk '{print $1 " Feodo.BankTrojan"}'
-}
+# ThreatFox full.csv (unzipped): first_seen_utc, ioc_id, ioc_value, ioc_type, ... Only
+# rows of type md5_hash; the MD5 is the third field. IOC values are submitted by users,
+# so they are lower-cased; a md5_hash row whose value is not an MD5 fails the feed.
 extract_threatfox_md5() {
-    { grep -aoE '"[a-fA-F0-9]{32}"' || true; } | tr -d '"' | tr 'A-F' 'a-f' | sort -u \
-        | awk '{print $1 " ThreatFox.IOC"}'
+    tr -d '\r' | { grep -av '^#' || true; } | { grep -aE '", ?"md5_hash", ?"' || true; } \
+        | sed -E 's/^"[^"]*", ?"[^"]*", ?"([^"]*)", ?"md5_hash", ?".*$/\1/' \
+        | awk '{print $1}' | tr 'A-F' 'a-f' | sort -u | awk '{print $1 " ThreatFox.IOC"}'
+}
+# URLhaus recent.csv: id, dateadded, url, url_status, ... The URL is the third field.
+# Rows whose URL field does not parse (a URL with an escaped quote) or holds whitespace
+# are skipped; a changed format yields no entries and fails on the minimum count.
+extract_urlhaus_urls() {
+    tr -d '\r' | { grep -av '^#' || true; } \
+        | { sed -nE 's/^"[^"]*", ?"[^"]*", ?"([^"]*)", ?".*$/\1/p' || true; } \
+        | { grep -aE '^https?://[^[:space:]]+$' || true; }
 }
 
 # drop_reserved_ipv4: filter on stdin/stdout. Drops every well-formed IPv4 address or
@@ -245,7 +364,6 @@ drop_reserved_ipv4() {
 extract_ipsum()   { tr -d '\r' | { grep -av '^#' || true; } | awk 'NF {print $1}' | drop_reserved_ipv4; }
 extract_netset()  { tr -d '\r' | { grep -av '^#' || true; } | awk 'NF {print $1}' | drop_reserved_ipv4; }
 extract_domains() { tr -d '\r' | { grep -avE '^#|^$|^Site' || true; } | awk 'NF {print $1}'; }
-extract_urls()    { tr -d '\r' | { grep -avE '^#|^$' || true; }; }
 
 # ioc_source NAME URL AUTH EXTRACT REGEX MIN APPENDTO
 # Downloads, validates and appends one source to the aggregate temp file. Returns 1
@@ -255,6 +373,7 @@ ioc_source() {
     local raw="$WORK/$name.raw" norm="$WORK/$name.norm"
     [[ "$auth" == "-" ]] && auth=""
     fetch_to "$name" "$url" "$raw" "$auth" || return 1
+    unpack_if_zip "$name" "$raw" || return 1
     reject_markup "$name" "$raw" || return 1
     if ! "$extract" < "$raw" > "$norm"; then
         feed_fail "$name" "extraction failed"

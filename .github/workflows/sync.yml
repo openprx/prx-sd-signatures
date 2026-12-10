@@ -32,10 +32,10 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        run: sudo apt-get install -y curl git
+        run: sudo apt-get install -y curl git unzip
 
-      # Third-party content (cloned YARA repositories, ClamAV) is handled in a step that
-      # has no secret in its environment. sync.sh refuses yara/clamav in GitHub Actions
+      # Third-party content (cloned YARA repositories, and ClamAV when it is enabled in
+      # sync.conf) is handled in a step that has no secret in its environment. sync.sh refuses yara/clamav in GitHub Actions
       # when ABUSECH_AUTH_KEY is set. The step records sync.sh's exit status (0 all fine,
       # 3 finished with failed feeds, anything else aborted) and never stops the job.
       - name: Sync YARA and ClamAV (no secrets)
@@ -82,7 +82,7 @@ jobs:
           fi
           DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
           HASH_COUNT=$(cat hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || echo 0)
-          YARA_COUNT=$(find yara -type f \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
+          YARA_COUNT=$(find yara -type f \( -name "*.yar" -o -name "*.yara" -o -name "*.rule" \) 2>/dev/null | wc -l)
           git commit -m "sync: update signatures ($DATE)
 
           SHA-256 hashes: $HASH_COUNT

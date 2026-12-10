@@ -21,12 +21,40 @@
 set -euo pipefail
 export LC_ALL=C
 
+# Every command that expands the key runs with xtrace off, so "bash -x sync.sh" (or a
+# "set -x" added while debugging) never prints it. xtrace_off remembers whether tracing
+# was on; xtrace_restore switches it back on.
+SYNC_XTRACE=false
+xtrace_off() {
+    SYNC_XTRACE=false
+    if [[ $- == *x* ]]; then
+        SYNC_XTRACE=true
+        set +x
+    fi
+}
+xtrace_restore() {
+    if [[ "$SYNC_XTRACE" == "true" ]]; then
+        set -x
+    fi
+    return 0
+}
+# have_key: true when an abuse.ch Auth-Key was given (checked without tracing the value).
+have_key() {
+    local r=1
+    xtrace_off
+    [[ -n "${SYNC_ABUSECH_KEY:-}" ]] && r=0
+    xtrace_restore
+    return "$r"
+}
+
 # Keep the abuse.ch Auth-Key in an unexported shell variable and remove it from the
 # environment before any child process starts, so git, curl and cp never inherit it.
 # (The workflow also runs the third-party parts in a step that has no secret at all.)
+xtrace_off
 SYNC_ABUSECH_KEY="${ABUSECH_AUTH_KEY:-}"
 export -n SYNC_ABUSECH_KEY
 unset ABUSECH_AUTH_KEY
+xtrace_restore
 
 # Exit codes: 0 every enabled feed updated; 3 the run finished but some feeds failed
 # (their previous data kept, everything else consistent); 2 usage error; any other
@@ -74,7 +102,7 @@ want() { [[ "$CATS" == *",$1,"* ]]; }
 
 # In GitHub Actions the third-party parts (cloned YARA repositories, ClamAV) must run in
 # a step without the abuse.ch secret. Refuse a run that would mix them.
-if [[ "${GITHUB_ACTIONS:-}" == "true" && -n "$SYNC_ABUSECH_KEY" ]] && { want yara || want clamav; }; then
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]] && have_key && { want yara || want clamav; }; then
     echo "Refusing to sync yara or clamav with ABUSECH_AUTH_KEY set; run them in a step without secrets."
     exit "$EXIT_USAGE"
 fi
@@ -84,12 +112,16 @@ fi
 [[ -f "$CONF" ]] && source "$CONF"
 DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
 GIT_DEPTH=${GIT_DEPTH:-1}
-YARA_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._+-]*\.yara?$'
+# Rule files: .yar, .yara and .rule, the extensions the PRX-SD engine loads
+# (crates/signatures/src/rule_walk.rs, RULE_EXTENSIONS). InQuest ships only .rule files.
+YARA_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._+-]*\.(yar|yara|rule)$'
+YARA_FIND=( \( -name '*.yar' -o -name '*.yara' -o -name '*.rule' \) )
 SHRINK_MIN_PERCENT=${SHRINK_MIN_PERCENT:-50}
 YARA_MAX_FILE_BYTES=${YARA_MAX_FILE_BYTES:-4194304}
 YARA_MAX_SOURCE_BYTES=${YARA_MAX_SOURCE_BYTES:-67108864}
 YARA_MIN=${YARA_MIN:-1}
-for v in DOWNLOAD_TIMEOUT GIT_DEPTH SHRINK_MIN_PERCENT YARA_MAX_FILE_BYTES YARA_MAX_SOURCE_BYTES YARA_MIN; do
+UNZIP_MAX_BYTES=${UNZIP_MAX_BYTES:-536870912}
+for v in DOWNLOAD_TIMEOUT GIT_DEPTH SHRINK_MIN_PERCENT YARA_MAX_FILE_BYTES YARA_MAX_SOURCE_BYTES YARA_MIN UNZIP_MAX_BYTES; do
     if [[ ! "${!v}" =~ ^[0-9]+$ ]]; then
         echo "sync.conf: $v must be a non-negative integer"
         exit "$EXIT_USAGE"
@@ -164,8 +196,8 @@ show_stats() {
 
     sha_count=$(cat "$SCRIPT_DIR"/hashes/sha256/*.txt 2>/dev/null | grep -cv '^#\|^$' || true)
     md5_count=$(cat "$SCRIPT_DIR"/hashes/md5/*.txt 2>/dev/null | grep -cv '^#\|^$' || true)
-    yara_files=$(find "$SCRIPT_DIR/yara" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l || true)
-    yara_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" 2>/dev/null | wc -l || true)
+    yara_files=$(find "$SCRIPT_DIR/yara" "${YARA_FIND[@]}" 2>/dev/null | wc -l || true)
+    yara_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" --include="*.rule" 2>/dev/null | wc -l || true)
     ioc_ips=$(line_count "$SCRIPT_DIR/ioc/ip-blocklist.txt")
     ioc_domains=$(line_count "$SCRIPT_DIR/ioc/domain-blocklist.txt")
     ioc_urls=$(line_count "$SCRIPT_DIR/ioc/url-blocklist.txt")
@@ -198,37 +230,50 @@ fi
 # ═══════════════════════════════════════════════════════
 #  HASHES
 # ═══════════════════════════════════════════════════════
-# abuse.ch exports need an Auth-Key (ABUSECH_AUTH_KEY, from the environment only).
-# URLs and minimum entry counts come from sync.conf; the defaults below match it.
+# abuse.ch feeds need an Auth-Key (ABUSECH_AUTH_KEY, from the environment only).
+# URLs and minimum entry counts come from sync.conf; the defaults below match it, and
+# sync.conf names the official page each URL comes from. {AUTH_KEY} in a URL means the
+# key goes in the URL path (file exports); without it the key goes in the Auth-Key
+# header (query APIs). See fetch_to in lib/feed.sh.
+#
+# Feodo Tracker no longer publishes a malware hash list (the old
+# /downloads/malware_hashes.csv answers 404 and https://feodotracker.abuse.ch/blocklist/
+# lists IP blocklists only), so that feed was dropped.
+
+# Default URLs (kept in variables: a "}" inside ${VAR:-default} would end the expansion).
+DEFAULT_MALWAREBAZAAR_URL='https://mb-api.abuse.ch/v2/files/exports/{AUTH_KEY}/recent.csv'
+DEFAULT_URLHAUS_URL='https://urlhaus-api.abuse.ch/v1/payloads/recent/'
+DEFAULT_THREATFOX_URL='https://threatfox-api.abuse.ch/v2/files/exports/{AUTH_KEY}/full.csv.zip'
+DEFAULT_URLHAUS_URLS_URL='https://urlhaus-api.abuse.ch/v2/files/exports/{AUTH_KEY}/recent.csv'
 
 sync_hashes() {
     header "Syncing Hash Signatures"
 
+    # Previous data is kept when a feed fails, so it must be valid feed data itself.
+    purge_invalid "$SCRIPT_DIR/hashes/sha256/malwarebazaar.txt" "$RE_SHA256_LINE"
+    purge_invalid "$SCRIPT_DIR/hashes/sha256/urlhaus.txt" "$RE_SHA256_LINE"
+    purge_invalid "$SCRIPT_DIR/hashes/sha256/feodo.txt" "$RE_SHA256_LINE"
+    purge_invalid "$SCRIPT_DIR/hashes/md5/threatfox.txt" "$RE_MD5_LINE"
+    purge_invalid "$SCRIPT_DIR/hashes/md5/virusshare.txt" "$RE_MD5_LINE"
+
     if [[ "${MALWAREBAZAAR_ENABLED:-true}" == "true" ]]; then
         log "MalwareBazaar (SHA-256, last 48h)..."
-        hash_feed MalwareBazaar "${MALWAREBAZAAR_URL:-https://bazaar.abuse.ch/export/txt/sha256/recent/}" auth \
+        hash_feed MalwareBazaar "${MALWAREBAZAAR_URL:-$DEFAULT_MALWAREBAZAAR_URL}" auth \
             extract_malwarebazaar "$SCRIPT_DIR/hashes/sha256/malwarebazaar.txt" "abuse.ch MalwareBazaar" \
             "$RE_SHA256_LINE" "${MALWAREBAZAAR_MIN:-100}"
     fi
 
     if [[ "${URLHAUS_ENABLED:-true}" == "true" ]]; then
-        log "URLhaus payload hashes..."
-        hash_feed URLhaus "${URLHAUS_URL:-https://urlhaus.abuse.ch/downloads/payloads/}" auth \
+        log "URLhaus payload hashes (last 3 days, at most 1000)..."
+        hash_feed URLhaus "${URLHAUS_URL:-$DEFAULT_URLHAUS_URL}" auth \
             extract_urlhaus "$SCRIPT_DIR/hashes/sha256/urlhaus.txt" "abuse.ch URLhaus" \
             "$RE_SHA256_LINE" "${URLHAUS_MIN:-10}"
     fi
 
-    if [[ "${FEODO_ENABLED:-true}" == "true" ]]; then
-        log "Feodo Tracker (banking trojans)..."
-        hash_feed Feodo "${FEODO_URL:-https://feodotracker.abuse.ch/downloads/malware_hashes.csv}" auth \
-            extract_feodo "$SCRIPT_DIR/hashes/sha256/feodo.txt" "abuse.ch Feodo Tracker" \
-            "$RE_SHA256_LINE" "${FEODO_MIN:-5}"
-    fi
-
-    # The ThreatFox export used here is the MD5 export, so it goes to hashes/md5/.
+    # The ThreatFox feed takes the md5_hash IOCs of the full export, so it goes to hashes/md5/.
     if [[ "${THREATFOX_ENABLED:-true}" == "true" ]]; then
         log "ThreatFox IOC hashes (MD5)..."
-        hash_feed ThreatFox "${THREATFOX_URL:-https://threatfox.abuse.ch/export/json/md5/recent/}" auth \
+        hash_feed ThreatFox "${THREATFOX_URL:-$DEFAULT_THREATFOX_URL}" auth \
             extract_threatfox_md5 "$SCRIPT_DIR/hashes/md5/threatfox.txt" "abuse.ch ThreatFox" \
             "$RE_MD5_LINE" "${THREATFOX_MIN:-50}"
     fi
@@ -289,7 +334,7 @@ yara_source_fail() {
 }
 
 # sync_git_repo NAME URL TARGET [SUBDIR]
-# Clones URL and replaces TARGET with the .yar/.yara files found under SUBDIR of the
+# Clones URL and replaces TARGET with the .yar/.yara/.rule files found under SUBDIR of the
 # clone, flattened into one directory. The repository content is untrusted:
 #   - only regular files are taken; a rule-named symlink or special file, or a SUBDIR
 #     that is a symlink or resolves outside the clone, refuses the whole source;
@@ -331,19 +376,19 @@ sync_git_repo() {
 
     # find -P (the default) never follows symlinks, so links are seen as links.
     local odd big
-    odd=$(find "$src_real" \( -name '*.yar' -o -name '*.yara' \) ! -type f ! -type d | wc -l | tr -d ' ')
+    odd=$(find "$src_real" "${YARA_FIND[@]}" ! -type f ! -type d | wc -l | tr -d ' ')
     if [[ "$odd" -ne 0 ]]; then
         yara_source_fail "$name" "$odd rule-named entries are symlinks or special files" "$tmp_dir"
         return 0
     fi
-    big=$(find "$src_real" -type f \( -name '*.yar' -o -name '*.yara' \) -size +"${YARA_MAX_FILE_BYTES}"c | wc -l | tr -d ' ')
+    big=$(find "$src_real" -type f "${YARA_FIND[@]}" -size +"${YARA_MAX_FILE_BYTES}"c | wc -l | tr -d ' ')
     if [[ "$big" -ne 0 ]]; then
         yara_source_fail "$name" "$big rule files are larger than $YARA_MAX_FILE_BYTES bytes" "$tmp_dir"
         return 0
     fi
     local list="$tmp_dir/files" seen="$tmp_dir/seen-names"
     : > "$seen"; : > "$seen.exact"
-    if ! find "$src_real" -type f \( -name '*.yar' -o -name '*.yara' \) -print0 > "$list.unsorted" \
+    if ! find "$src_real" -type f "${YARA_FIND[@]}" -print0 > "$list.unsorted" \
         || ! sort -z "$list.unsorted" > "$list"; then
         yara_source_fail "$name" "could not list the rule files" "$tmp_dir"
         return 0
@@ -419,7 +464,7 @@ sync_git_repo() {
         return 0
     fi
     if [[ "$count" -lt "$YARA_MIN" ]]; then
-        yara_source_fail "$name" "clone contains $count .yar/.yara files, minimum is $YARA_MIN" "$tmp_dir"
+        yara_source_fail "$name" "clone contains $count .yar/.yara/.rule files, minimum is $YARA_MIN" "$tmp_dir"
         return 0
     fi
     total=$(find "$stage" -type f -exec cat -- {} + | wc -c | tr -d ' ')
@@ -428,7 +473,7 @@ sync_git_repo() {
         return 0
     fi
     if [[ -d "$target" ]]; then
-        old_count=$(find "$target" -type f \( -name '*.yar' -o -name '*.yara' \) | wc -l | tr -d ' ')
+        old_count=$(find "$target" -type f "${YARA_FIND[@]}" | wc -l | tr -d ' ')
     fi
     if ! shrink_ok "$name" "$old_count" "$count"; then
         yara_cleanup "$tmp_dir"
@@ -473,7 +518,7 @@ sync_yara() {
         cp "$prx_yara"/malware/trojan.yar "$prx_yara"/malware/backdoor.yar "$prx_yara"/malware/ransomware.yar "$prx_yara"/malware/worm.yar "$SCRIPT_DIR/yara/builtin/windows/" 2>/dev/null || true
         cp "$prx_yara"/malware/cross_platform.yar "$SCRIPT_DIR/yara/builtin/cross-platform/" 2>/dev/null || true
         cp "$prx_yara"/packer/*.yar "$prx_yara"/pua/*.yar "$prx_yara"/test/*.yar "$SCRIPT_DIR/yara/builtin/" 2>/dev/null || true
-        local c; c=$(find "$SCRIPT_DIR/yara/builtin" \( -name "*.yar" -o -name "*.yara" \) | wc -l)
+        local c; c=$(find "$SCRIPT_DIR/yara/builtin" "${YARA_FIND[@]}" | wc -l)
         ok "Built-in: $c rule files"
     fi
 
@@ -489,8 +534,8 @@ sync_yara() {
 
     # --- Stats ---
     local total_files total_rules
-    total_files=$(find "$SCRIPT_DIR/yara" \( -name "*.yar" -o -name "*.yara" \) 2>/dev/null | wc -l)
-    total_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" 2>/dev/null | wc -l)
+    total_files=$(find "$SCRIPT_DIR/yara" "${YARA_FIND[@]}" 2>/dev/null | wc -l)
+    total_rules=$(grep -r "^rule " "$SCRIPT_DIR/yara" --include="*.yar" --include="*.yara" --include="*.rule" 2>/dev/null | wc -l)
     stat "Total YARA: $total_files files, ~$total_rules rules"
 }
 
@@ -501,7 +546,8 @@ sync_yara() {
 sync_clamav() {
     header "Syncing ClamAV Official Database"
 
-    if [[ "${CLAMAV_ENABLED:-true}" != "true" ]]; then
+    # Off by default: see the ClamAV section of sync.conf.
+    if [[ "${CLAMAV_ENABLED:-false}" != "true" ]]; then
         log "ClamAV: disabled in config"
         return
     fi
@@ -564,6 +610,11 @@ sync_ioc() {
 
     local ioc_dir="$SCRIPT_DIR/ioc" agg allok n
 
+    # Previous lists are kept when a source fails, so they must be valid lists themselves.
+    purge_invalid "$ioc_dir/ip-blocklist.txt" "$RE_IPV4_LINE"
+    purge_invalid "$ioc_dir/domain-blocklist.txt" "$RE_DOMAIN_LINE"
+    purge_invalid "$ioc_dir/url-blocklist.txt" "$RE_URL_LINE"
+
     log "Aggregating IP blocklists..."
     agg="$WORK/ip.agg"; : > "$agg"; allok=true; n=0
     if [[ "${IPSUM_ENABLED:-true}" == "true" ]]; then
@@ -585,9 +636,10 @@ sync_ioc() {
 
     log "Aggregating domain blocklists..."
     agg="$WORK/domain.agg"; : > "$agg"; allok=true; n=0
-    if [[ "${SANS_ENABLED:-true}" == "true" ]]; then
+    # Off by default: SANS ISC no longer publishes a suspicious-domain feed (see sync.conf).
+    if [[ "${SANS_ENABLED:-false}" == "true" ]]; then
         n=$((n + 1))
-        ioc_source SANS "${SANS_URL:-https://isc.sans.edu/feeds/suspiciousdomains_High.txt}" - \
+        ioc_source SANS "${SANS_URL:-}" - \
             extract_domains "$RE_DOMAIN_LINE" "${SANS_MIN:-10}" "$agg" || allok=false
     fi
     finish_ioc Domain "$ioc_dir/domain-blocklist.txt" "$agg" "$allok" "$n"
@@ -596,8 +648,8 @@ sync_ioc() {
     agg="$WORK/url.agg"; : > "$agg"; allok=true; n=0
     if [[ "${URLHAUS_URLS_ENABLED:-true}" == "true" ]]; then
         n=$((n + 1))
-        ioc_source URLhaus-URLs "${URLHAUS_URLS_URL:-https://urlhaus.abuse.ch/downloads/text_recent/}" auth \
-            extract_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" || allok=false
+        ioc_source URLhaus-URLs "${URLHAUS_URLS_URL:-$DEFAULT_URLHAUS_URLS_URL}" auth \
+            extract_urlhaus_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" || allok=false
     fi
     finish_ioc URL "$ioc_dir/url-blocklist.txt" "$agg" "$allok" "$n"
 }

@@ -25,7 +25,7 @@ sd scan /path/to/file
 prx-sd-signatures/
 ├── hashes/              # Hash-based signatures
 │   ├── sha256/          #   SHA-256 blocklists (one per source)
-│   └── md5/             #   MD5 blocklists (VirusShare, --full mode)
+│   └── md5/             #   MD5 blocklists (ThreatFox; VirusShare when enabled)
 │
 ├── yara/                # YARA detection rules (38,800+ rules)
 │   ├── builtin/         #   PRX-SD curated rules (MIT licensed)
@@ -39,12 +39,11 @@ prx-sd-signatures/
 │   └── inquest/         #   Document malware rules
 │
 ├── ioc/                 # Indicators of Compromise
-│   ├── ip-blocklist.txt    # 585K+ malicious IPs (FireHOL + IPsum)
-│   ├── domain-blocklist.txt # Malicious domains (SANS + abuse.ch)
-│   └── url-blocklist.txt   # Malicious URLs (URLhaus + ET)
+│   ├── ip-blocklist.txt    # Malicious IPs (IPsum + FireHOL + ET)
+│   ├── domain-blocklist.txt # Malicious domains (no source enabled at present)
+│   └── url-blocklist.txt   # Malicious URLs (URLhaus)
 │
-├── clamav/              # ClamAV signature databases (.cvd)
-├── feeds/               # Raw threat intelligence feeds
+├── clamav/              # ClamAV databases, local only (git-ignored, off by default)
 ├── sync.sh              # Main synchronization script
 └── sync.conf            # Source configuration
 ```
@@ -53,14 +52,15 @@ prx-sd-signatures/
 
 ### Hash Signatures
 
-| Source | Type | Update Frequency | License |
-|--------|------|-----------------|---------|
-| abuse.ch MalwareBazaar | SHA-256 | Every 5 min | Free |
-| abuse.ch URLhaus | SHA-256 | Hourly | Free |
-| abuse.ch Feodo Tracker | SHA-256 | Every 5 min | Free |
-| abuse.ch ThreatFox | SHA-256 | Continuous | Free |
-| abuse.ch SSL Blacklist | SHA-1 | Every 5 min | Free |
-| VirusShare | MD5 | Periodic | Free |
+| Source | Type | Endpoint | Auth-Key |
+|--------|------|----------|----------|
+| abuse.ch MalwareBazaar | SHA-256, last 48 h | `mb-api.abuse.ch/v2/files/exports/<key>/recent.csv` | URL path |
+| abuse.ch URLhaus | SHA-256 of payloads, last 3 days (max 1000) | `urlhaus-api.abuse.ch/v1/payloads/recent/` | `Auth-Key` header |
+| abuse.ch ThreatFox | MD5 IOCs, past 6 months | `threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip` | URL path |
+| VirusShare | MD5 | `virusshare.com/hashfiles/` (off by default) | none |
+
+abuse.ch Feodo Tracker no longer publishes a malware hash list, so it is not synced.
+`sync.conf` names the official page each endpoint comes from.
 
 ### YARA Rules
 
@@ -74,7 +74,7 @@ prx-sd-signatures/
 | ReversingLabs | ~100 | MIT | Active |
 | Google GCTI | ~100 | Apache-2.0 | Archived |
 | ESET IOC | ~50 | BSD | Active |
-| InQuest | ~20 | GPL | Active |
+| InQuest (`.rule` files) | ~40 | GPL | Unchanged since 2022 |
 
 ### IOC Feeds
 
@@ -83,14 +83,16 @@ prx-sd-signatures/
 | IPsum (aggregated) | IP | 585K+ IPs | Free |
 | FireHOL level1 | IP | Aggregated from 400+ feeds | Free |
 | Emerging Threats | IP | IDS rule-based | Free |
-| SANS ISC | Domain | Daily suspicious domains | Free |
-| URLhaus | URL | Malicious URL payloads | Free |
+| URLhaus (`recent.csv` export, key in URL path) | URL | Malware distribution URLs | Free |
+
+The SANS ISC suspicious-domain feed no longer exists (its official feed list has no
+replacement), so it is disabled and the domain list is not rebuilt.
 
 ### ClamAV
 
-| Source | Signatures | License |
-|--------|-----------|---------|
-| ClamAV Official DB | 11M+ | GPL-2.0 |
+ClamAV is off by default. The official CDN serves its databases to `freshclam` only,
+and the `.cvd` files are git-ignored, so the scheduled sync never published them. Use
+`freshclam` for a local ClamAV database.
 
 ## Hash File Format
 
@@ -127,10 +129,17 @@ tests/sync-failure.sh
 ```
 
 Every feed is validated before it replaces anything, and a failed feed keeps its
-previous data. Exit status: `0` every enabled feed updated; `3` the run finished but
-some feeds failed; `2` usage error; anything else means the run aborted and its result
-must not be committed. The abuse.ch exports need `ABUSECH_AUTH_KEY` in the
-environment.
+previous data. A published file that does not hold valid data in its own format (an
+error page, for example) is removed before the feeds run, so a failed feed never keeps
+it. Exit status: `0` every enabled feed updated; `3` the run finished but some feeds
+failed; `2` usage error; anything else means the run aborted and its result must not
+be committed.
+
+The abuse.ch feeds need `ABUSECH_AUTH_KEY` in the environment (a free key from
+https://auth.abuse.ch/). The file exports take the key in the URL path, written as
+`{AUTH_KEY}` in `sync.conf`; the query API takes it in the `Auth-Key` header. Either way
+the key reaches `curl` only on stdin, never in its arguments, the environment of child
+processes or the log, also under `bash -x`.
 
 ## Configuration
 
@@ -140,14 +149,14 @@ Edit `sync.conf` to enable/disable individual sources:
 # Example: disable VirusShare (very large)
 VIRUSSHARE_ENABLED=false
 
-# Example: enable ClamAV sync
-CLAMAV_ENABLED=true
+# Example: limit the uncompressed size of a zip export (bytes)
+UNZIP_MAX_BYTES=536870912
 ```
 
 ## Automated Updates
 
 GitHub Actions runs `sync.sh` every 6 hours to keep signatures up to date. The
-cloned YARA repositories and ClamAV are synced in a step without any secret; only the
+cloned YARA repositories (and ClamAV, when enabled) are synced in a step without any secret; only the
 abuse.ch and IOC step gets `ABUSECH_AUTH_KEY`, and only the commit step gets push
 credentials. The result is committed when every step finished (exit `0` or `3`); the
 job ends red when any feed failed. `ci/sync-step.sh` holds the step logic.
@@ -165,8 +174,10 @@ sd import prx-sd-signatures/hashes/sha256/builtin.txt
 
 ### Import ClamAV databases
 
+With databases fetched locally by `freshclam`:
+
 ```bash
-sd import-clamav prx-sd-signatures/clamav/main.cvd prx-sd-signatures/clamav/daily.cvd
+sd import-clamav /path/to/main.cvd /path/to/daily.cvd
 ```
 
 ### Use as data directory
