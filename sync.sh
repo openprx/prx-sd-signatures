@@ -111,6 +111,13 @@ fi
 # shellcheck source=sync.conf
 [[ -f "$CONF" ]] && source "$CONF"
 DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
+# Large sources (the URLhaus URL export is about 30 MB) get a longer overall limit; a
+# transfer that stalls is stopped by the speed check instead, not by the clock.
+DOWNLOAD_TIMEOUT_LARGE=${DOWNLOAD_TIMEOUT_LARGE:-900}
+DOWNLOAD_CONNECT_TIMEOUT=${DOWNLOAD_CONNECT_TIMEOUT:-30}
+DOWNLOAD_STALL_SECS=${DOWNLOAD_STALL_SECS:-30}
+DOWNLOAD_MIN_SPEED=${DOWNLOAD_MIN_SPEED:-10240}
+DOWNLOAD_RETRIES=${DOWNLOAD_RETRIES:-3}
 GIT_DEPTH=${GIT_DEPTH:-1}
 # Rule files: .yar, .yara and .rule, the extensions the PRX-SD engine loads
 # (crates/signatures/src/rule_walk.rs, RULE_EXTENSIONS). InQuest ships only .rule files.
@@ -121,7 +128,7 @@ YARA_MAX_FILE_BYTES=${YARA_MAX_FILE_BYTES:-4194304}
 YARA_MAX_SOURCE_BYTES=${YARA_MAX_SOURCE_BYTES:-67108864}
 YARA_MIN=${YARA_MIN:-1}
 UNZIP_MAX_BYTES=${UNZIP_MAX_BYTES:-536870912}
-for v in DOWNLOAD_TIMEOUT GIT_DEPTH SHRINK_MIN_PERCENT YARA_MAX_FILE_BYTES YARA_MAX_SOURCE_BYTES YARA_MIN UNZIP_MAX_BYTES; do
+for v in DOWNLOAD_TIMEOUT DOWNLOAD_TIMEOUT_LARGE DOWNLOAD_CONNECT_TIMEOUT DOWNLOAD_STALL_SECS DOWNLOAD_MIN_SPEED DOWNLOAD_RETRIES GIT_DEPTH SHRINK_MIN_PERCENT YARA_MAX_FILE_BYTES YARA_MAX_SOURCE_BYTES YARA_MIN UNZIP_MAX_BYTES; do
     if [[ ! "${!v}" =~ ^[0-9]+$ ]]; then
         echo "sync.conf: $v must be a non-negative integer"
         exit "$EXIT_USAGE"
@@ -649,7 +656,7 @@ sync_ioc() {
     if [[ "${URLHAUS_URLS_ENABLED:-true}" == "true" ]]; then
         n=$((n + 1))
         ioc_source URLhaus-URLs "${URLHAUS_URLS_URL:-$DEFAULT_URLHAUS_URLS_URL}" auth \
-            extract_urlhaus_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" || allok=false
+            extract_urlhaus_urls "$RE_URL_LINE" "${URLHAUS_URLS_MIN:-50}" "$agg" "$DOWNLOAD_TIMEOUT_LARGE" || allok=false
     fi
     finish_ioc URL "$ioc_dir/url-blocklist.txt" "$agg" "$allok" "$n"
 }

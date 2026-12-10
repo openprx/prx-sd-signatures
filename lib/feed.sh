@@ -3,7 +3,8 @@
 # Feed download and validation helpers for sync.sh (sourced, not executed).
 #
 # Contract used by every feed:
-#   1. download into a private work directory with curl --fail (HTTP errors are errors);
+#   1. download into a private work directory with curl --fail (HTTP errors, timeouts,
+#      stalls and short bodies are errors);
 #   2. reject empty files, NUL bytes, markup and error pages;
 #   3. normalise to the final line format;
 #   4. validate every line against the format regex and require a minimum count;
@@ -45,9 +46,12 @@ feed_fail() {
     FAILED_FEEDS+=("$1")
 }
 
-# fetch_to NAME URL DEST [auth]
-# Downloads URL to DEST. Fails closed: any HTTP error status, transport error or
-# timeout is a failure and leaves no DEST. With "auth" the abuse.ch Auth-Key from
+# fetch_to NAME URL DEST [auth] [MAXTIME]
+# Downloads URL to DEST. Fails closed: any HTTP error status, transport error, timeout,
+# stalled transfer (below DOWNLOAD_MIN_SPEED bytes/s for DOWNLOAD_STALL_SECS seconds) or
+# body that differs in size from the Content-Length the server announced is a failure
+# and leaves no DEST. MAXTIME (default DOWNLOAD_TIMEOUT) is the overall limit for this
+# source; large sources pass a bigger one and rely on the stall check. With "auth" the abuse.ch Auth-Key from
 # $SYNC_ABUSECH_KEY is sent: in the URL path when URL contains
 # $ABUSECH_KEY_PLACEHOLDER, otherwise as the Auth-Key header. Either way the key only
 # reaches curl on stdin as a config file ("url = ..." or "header = ..."), so it never
@@ -56,7 +60,7 @@ feed_fail() {
 # and no message names the URL. Redirects are not followed on authenticated requests,
 # so the key cannot reach another host.
 fetch_to() {
-    local name="$1" url="$2" dest="$3" auth="${4:-}"
+    local name="$1" url="$2" dest="$3" auth="${4:-}" maxtime="${5:-${DOWNLOAD_TIMEOUT:-120}}"
     local proto='=https'
     # Test hook: plain HTTP is allowed only to the loopback address, and only when asked for.
     if [[ "${SYNC_ALLOW_LOOPBACK_HTTP:-}" == "1" && "$url" == http://127.0.0.1:* ]]; then
@@ -67,10 +71,13 @@ fetch_to() {
         return 1
     fi
     # --globoff: "{}" and "[]" in a URL are literal characters, never curl URL globbing.
-    local -a args=(--fail --show-error --silent --globoff --proto "$proto" --retry 3 --retry-delay 5
-        --max-time "${DOWNLOAD_TIMEOUT:-120}" --output "$dest")
+    local hdrf="$WORK/curl.hdr"
+    local -a args=(--fail --show-error --silent --globoff --proto "$proto" --retry "${DOWNLOAD_RETRIES:-3}" --retry-delay 5
+        --connect-timeout "${DOWNLOAD_CONNECT_TIMEOUT:-30}" --max-time "$maxtime"
+        --speed-limit "${DOWNLOAD_MIN_SPEED:-10240}" --speed-time "${DOWNLOAD_STALL_SECS:-30}"
+        --dump-header "$hdrf" --output "$dest")
     local rc=0 errf="$WORK/curl.err" why=""
-    rm -f "$dest" "$errf"
+    rm -f "$dest" "$errf" "$hdrf"
     if [[ "$auth" == "auth" ]]; then
         xtrace_off
         if [[ -z "${SYNC_ABUSECH_KEY:-}" ]]; then
@@ -101,6 +108,27 @@ fetch_to() {
     if [[ $rc -ne 0 ]]; then
         rm -f "$dest"
         feed_fail "$name" "download failed (curl exit $rc)"
+        return 1
+    fi
+    if ! download_complete "$name" "$dest" "$hdrf"; then
+        rm -f "$dest" "$hdrf"
+        return 1
+    fi
+    rm -f "$hdrf"
+    return 0
+}
+
+# download_complete NAME FILE HEADERS: curl exit 0 is not enough for a body that ended
+# early without a transport error. The size of FILE must equal the Content-Length of the
+# final response when the server sent one (the last one in HEADERS, after redirects).
+download_complete() {
+    local name="$1" file="$2" hdrs="$3" want have
+    [[ -f "$file" ]] || { feed_fail "$name" "download left no file"; return 1; }
+    want=$(tr -d '\r' < "$hdrs" 2> /dev/null | awk 'tolower($1) == "content-length:" {v = $2} END {print v}')
+    [[ "$want" =~ ^[0-9]+$ ]] || return 0
+    have=$(wc -c < "$file" | tr -d ' ')
+    if [[ "$have" -ne "$want" ]]; then
+        feed_fail "$name" "incomplete download ($have of $want bytes)"
         return 1
     fi
     return 0
@@ -365,14 +393,14 @@ extract_ipsum()   { tr -d '\r' | { grep -av '^#' || true; } | awk 'NF {print $1}
 extract_netset()  { tr -d '\r' | { grep -av '^#' || true; } | awk 'NF {print $1}' | drop_reserved_ipv4; }
 extract_domains() { tr -d '\r' | { grep -avE '^#|^$|^Site' || true; } | awk 'NF {print $1}'; }
 
-# ioc_source NAME URL AUTH EXTRACT REGEX MIN APPENDTO
+# ioc_source NAME URL AUTH EXTRACT REGEX MIN APPENDTO [MAXTIME]
 # Downloads, validates and appends one source to the aggregate temp file. Returns 1
 # when the source failed, so the caller can keep the previous aggregate.
 ioc_source() {
-    local name="$1" url="$2" auth="$3" extract="$4" regex="$5" min="$6" append="$7"
+    local name="$1" url="$2" auth="$3" extract="$4" regex="$5" min="$6" append="$7" maxtime="${8:-}"
     local raw="$WORK/$name.raw" norm="$WORK/$name.norm"
     [[ "$auth" == "-" ]] && auth=""
-    fetch_to "$name" "$url" "$raw" "$auth" || return 1
+    fetch_to "$name" "$url" "$raw" "$auth" "$maxtime" || return 1
     unpack_if_zip "$name" "$raw" || return 1
     reject_markup "$name" "$raw" || return 1
     if ! "$extract" < "$raw" > "$norm"; then

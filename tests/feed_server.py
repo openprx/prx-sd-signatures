@@ -10,6 +10,7 @@ EXPECTED_AUTH_KEY, like the abuse.ch file exports.
 import http.server
 import io
 import sys
+import time
 import zipfile
 
 # MalwareBazaar recent.csv layout: quoted fields separated by ", ", "#" header lines.
@@ -142,6 +143,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", f"http://127.0.0.1:{PORT}/redirect-target")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif self.path in ("/auth/urls-stall", "/auth/urls-trunc"):
+            # Announce the whole body, send only the first part. "stall" then goes
+            # silent (the client must give up on its own); "trunc" closes the connection.
+            if self.headers.get("Auth-Key") != EXPECTED_KEY:
+                self._send(403, "forbidden\n")
+                return
+            data = URLS.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data[: len(data) // 2])
+            self.wfile.flush()
+            if self.path.endswith("stall"):
+                time.sleep(8)
+            self.close_connection = True
         elif self.path in AUTH:
             if self.headers.get("Auth-Key") == EXPECTED_KEY:
                 self._send(200, AUTH[self.path])
@@ -167,5 +183,5 @@ if __name__ == "__main__":
     PORT = int(sys.argv[1])
     EXPECTED_KEY = sys.argv[2]
     HIT_LOG = sys.argv[3]
-    srv = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.serve_forever()

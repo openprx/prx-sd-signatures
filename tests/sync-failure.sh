@@ -356,6 +356,20 @@ run_sync iocshrink -- --category ioc
 check "ioc shrink (42 of 200): exits 3" rc_is iocshrink 3
 check "ioc shrink: IP list byte-identical" same_file "$(ipl iocshrink)" "$SCRATCH/iocshrink/previous/ip-blocklist.txt"
 
+# A source that stalls mid-body, and one whose body is cut short: the source fails, the
+# aggregate stays byte-identical, and no partial data is published.
+for kind in stall trunc; do
+    ioc_case "ioc$kind" URLHAUS_URLS_ENABLED=true "URLHAUS_URLS_URL=\"$BASE/auth/urls-$kind\"" URLHAUS_URLS_MIN=10 \
+        DOWNLOAD_RETRIES=0 DOWNLOAD_STALL_SECS=2 DOWNLOAD_MIN_SPEED=100000 DOWNLOAD_TIMEOUT_LARGE=20
+    run_sync "ioc$kind" -- --category ioc
+    check "ioc $kind: exits 3 (source failed)" rc_is "ioc$kind" 3
+    check "ioc $kind: failure reported" grep -qF 'URLhaus-URLs' "$SCRATCH/ioc$kind/out.log"
+    check "ioc $kind: URL list byte-identical" same_file "$SCRATCH/ioc$kind/ioc/url-blocklist.txt" "$SCRATCH/ioc$kind/previous/url-blocklist.txt"
+    check "ioc $kind: whole ioc directory unchanged" same_tree "$SCRATCH/ioc$kind/previous" "$SCRATCH/ioc$kind/ioc"
+done
+check "ioc stall: reported as a failed download" grep -qF 'download failed (curl exit 28)' "$SCRATCH/iocstall/out.log"
+check "ioc trunc: reported as a failed download" grep -qE 'download failed \(curl exit (18|56)\)|incomplete download' "$SCRATCH/ioctrunc/out.log"
+
 ioc_case iocnone
 run_sync iocnone -- --category ioc
 check "ioc with every source disabled: exits 0 (aggregates skipped)" rc_is iocnone 0
