@@ -60,6 +60,10 @@ prx-sd-signatures/
 | VirusShare | MD5 | `virusshare.com/hashfiles/` (off by default) | none |
 
 abuse.ch Feodo Tracker no longer publishes a malware hash list, so it is not synced.
+
+The abuse.ch data falls under the [abuse.ch Terms of Use](https://abuse.ch/terms-of-use/), which say that
+commercial or for-profit use may require a paid subscription; see [SOURCES.md](SOURCES.md) before using
+this data in a commercial product or service.
 `sync.conf` names the official page each endpoint comes from.
 
 ### YARA Rules
@@ -67,23 +71,23 @@ abuse.ch Feodo Tracker no longer publishes a malware hash list, so it is not syn
 | Source | Rules | License | Status |
 |--------|-------|---------|--------|
 | PRX-SD Built-in | 64 | MIT | Active |
-| Icewater | 16,432 | Free | Archived |
-| Neo23x0/signature-base | ~500 | CC-BY-NC | Active |
+| Icewater | 16,432 | RIL 3-Clause (non-standard) | Archived |
+| Neo23x0/signature-base | ~500 | Detection Rule License 1.1 | Active |
 | Yara-Rules/rules | ~300 | GPL-2.0 | Active |
-| Elastic protections | ~200 | Elastic License | Active |
+| Elastic protections | ~200 | Elastic License 2.0 | Active |
 | ReversingLabs | ~100 | MIT | Active |
 | Google GCTI | ~100 | Apache-2.0 | Archived |
-| ESET IOC | ~50 | BSD | Active |
-| InQuest (`.rule` files) | ~40 | GPL | Unchanged since 2022 |
+| ESET IOC | ~50 | BSD-2-Clause | Active |
+| InQuest (`.rule` files) | ~40 | MIT | Unchanged since 2022 |
 
 ### IOC Feeds
 
 | Source | Type | Content | License |
 |--------|------|---------|---------|
-| IPsum (aggregated) | IP | 585K+ IPs | Free |
-| FireHOL level1 | IP | Aggregated from 400+ feeds | Free |
-| Emerging Threats | IP | IDS rule-based | Free |
-| URLhaus (`recent.csv` export, key in URL path) | URL | Malware distribution URLs | Free |
+| IPsum (aggregated) | IP | 585K+ IPs | Unlicense; aggregated lists unconfirmed |
+| FireHOL level1 | IP | Aggregated from 400+ feeds | Unconfirmed |
+| Emerging Threats | IP | IDS rule-based | Unconfirmed |
+| URLhaus (`recent.csv` export, key in URL path) | URL | Malware distribution URLs | abuse.ch Terms of Use |
 
 The SANS ISC suspicious-domain feed no longer exists (its official feed list has no
 replacement), so it is disabled and the domain list is not rebuilt.
@@ -209,7 +213,7 @@ sd update
 
 ## License
 
-Each source retains its original license. See individual directories for details.
+Each source retains its original license. [SOURCES.md](SOURCES.md) lists every source with its licence or terms, what they allow for redistribution and commercial use, the attribution they require, how to withdraw the source, and the questions that are still open.
 
 PRX-SD built-in rules (`yara/builtin/`) are licensed under MIT.
 
