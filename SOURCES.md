@@ -52,6 +52,8 @@ Checked on 2026-12-14. Licence files of GitHub sources were read from the reposi
 
 For the project owner. Until each is decided, the free open-source client keeps today's sources, and no paid product, enterprise package, hosted service or mirror sold to customers ships a source whose row says **unconfirmed**, **unclear** or **may require a paid subscription** for that use.
 
+**Owner decision, 2026-12-15:** PRX-SD has no paid product, enterprise package, hosted service or mirror sold to customers, and none is planned. The free open-source client keeps every source listed above. Decisions 1 to 5 concern commercial or hosted offerings only and are not applicable while this holds; they must be settled before any such offering is proposed. The conditions that apply to every use (attribution, licence texts, the DRL 1.1 author rule of decision 6, withdrawal) still apply in full.
+
 1. **abuse.ch (MalwareBazaar, URLhaus, ThreatFox)**: whether the project's use (a free open-source client, and any commercial offering) needs a Spamhaus subscription, or qualifies under the contributor policy. Ask abuse.ch or Spamhaus in writing and record the answer here.
 2. **Icewater**: whether to keep a source whose terms the author may amend at will, for any commercial package.
 3. **Yara-Rules (GPL-2.0)**: whether GPL rule files may ship in a package with the non-GPL engine (aggregation), for commercial packages.
