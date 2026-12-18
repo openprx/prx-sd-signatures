@@ -1,6 +1,6 @@
 # Source: abuse.ch ThreatFox
-# Updated: 2026-12-18T12:23:50Z
-# Count: 9209
+# Updated: 2026-12-18T21:48:34Z
+# Count: 9210
 000215417b048b83caf3b3b4aca42bce ThreatFox.IOC
 0007e1a20d9443cb815780c52ea1cdfb ThreatFox.IOC
 000875cdc4a19e7a81255255b992b8f5 ThreatFox.IOC
@@ -7179,6 +7179,7 @@ c3fb146a44516f025122c71348c36b0e ThreatFox.IOC
 c40787767701935e3e94c6ae110d9bdf ThreatFox.IOC
 c41354155dc082e2cd6db84a69b35c28 ThreatFox.IOC
 c41d08dccbffc2447d518b80726303ce ThreatFox.IOC
+c42007dc13a2184cfc281a62cf228767 ThreatFox.IOC
 c444b3012b12ec2b2d9f7f8e7696379a ThreatFox.IOC
 c44c1362f1afd034b7f7dc32ab0b6b07 ThreatFox.IOC
 c44e30aa705a5d352079d63eaa1f3dce ThreatFox.IOC
