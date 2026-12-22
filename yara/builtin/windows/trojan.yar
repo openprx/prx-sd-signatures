@@ -2,7 +2,7 @@ rule Trojan_Process_Injection
 {
     meta:
         description = "Detects classic process injection techniques"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -24,7 +24,7 @@ rule Trojan_Keylogger_Indicators
 {
     meta:
         description = "Detects keylogger behavior patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -47,7 +47,7 @@ rule Trojan_Downloader_Generic
 {
     meta:
         description = "Detects generic downloader trojan patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 

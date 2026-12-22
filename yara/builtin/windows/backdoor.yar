@@ -2,7 +2,7 @@ rule Backdoor_Reverse_Shell
 {
     meta:
         description = "Detects reverse shell patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "critical"
 
@@ -32,7 +32,7 @@ rule Backdoor_Persistence_Registry
 {
     meta:
         description = "Detects registry-based persistence mechanisms"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -54,7 +54,7 @@ rule Backdoor_C2_Communication
 {
     meta:
         description = "Detects command-and-control communication patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 

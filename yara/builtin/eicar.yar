@@ -2,7 +2,7 @@ rule EICAR_Test_File
 {
     meta:
         description = "EICAR antivirus test file"
-        author = "prx-sd"
+        author = "sylvode-sd"
         reference = "https://www.eicar.org/download-anti-malware-testfile/"
         date = "2026-03-16"
         severity = "test"
@@ -18,7 +18,7 @@ rule EICAR_Test_File_Anywhere
 {
     meta:
         description = "EICAR test string found anywhere in file"
-        author = "prx-sd"
+        author = "sylvode-sd"
         severity = "test"
 
     strings:

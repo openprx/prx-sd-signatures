@@ -2,7 +2,7 @@ rule Ransomware_Generic_Strings
 {
     meta:
         description = "Detects generic ransomware indicators via string patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -35,7 +35,7 @@ rule Ransomware_File_Encryption_Pattern
 {
     meta:
         description = "Detects patterns typical of ransomware file encryption routines"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 

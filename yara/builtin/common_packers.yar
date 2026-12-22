@@ -2,7 +2,7 @@ rule ASPack_Packed
 {
     meta:
         description = "Detects ASPack packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "info"
 
@@ -20,7 +20,7 @@ rule Themida_Packed
 {
     meta:
         description = "Detects Themida/WinLicense protected executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 
@@ -39,7 +39,7 @@ rule VMProtect_Packed
 {
     meta:
         description = "Detects VMProtect packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 
@@ -58,7 +58,7 @@ rule PECompact_Packed
 {
     meta:
         description = "Detects PECompact packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "info"
 
@@ -76,7 +76,7 @@ rule MPRESS_Packed
 {
     meta:
         description = "Detects MPRESS packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "info"
 
@@ -93,7 +93,7 @@ rule Enigma_Protector
 {
     meta:
         description = "Detects Enigma Protector packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 

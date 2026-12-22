@@ -2,7 +2,7 @@ rule UPX_Packed
 {
     meta:
         description = "Detects UPX packed executables"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "info"
 
@@ -22,7 +22,7 @@ rule UPX_Modified
 {
     meta:
         description = "Detects modified UPX (header stripped/altered)"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 

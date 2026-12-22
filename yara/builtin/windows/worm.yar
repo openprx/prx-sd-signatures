@@ -2,7 +2,7 @@ rule Worm_Network_Propagation
 {
     meta:
         description = "Detects network worm propagation patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "critical"
 
@@ -30,7 +30,7 @@ rule Worm_USB_Propagation
 {
     meta:
         description = "Detects USB worm propagation via autorun"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -53,7 +53,7 @@ rule Worm_Email_Spreader
 {
     meta:
         description = "Detects email worm spreading patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 

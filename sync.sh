@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# PRX-SD Signatures Sync
+# Sylvode SD Signatures Sync
 #
 # Downloads and organizes threat intelligence from all free sources
-# into a unified format for the PRX-SD antivirus engine.
+# into a unified format for the Sylvode SD antivirus engine.
 #
 # Usage:
 #   ./sync.sh                        # Sync everything
@@ -119,7 +119,7 @@ DOWNLOAD_STALL_SECS=${DOWNLOAD_STALL_SECS:-30}
 DOWNLOAD_MIN_SPEED=${DOWNLOAD_MIN_SPEED:-10240}
 DOWNLOAD_RETRIES=${DOWNLOAD_RETRIES:-3}
 GIT_DEPTH=${GIT_DEPTH:-1}
-# Rule files: .yar, .yara and .rule, the extensions the PRX-SD engine loads
+# Rule files: .yar, .yara and .rule, the extensions the Sylvode SD engine loads
 # (crates/signatures/src/rule_walk.rs, RULE_EXTENSIONS). InQuest ships only .rule files.
 YARA_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._+-]*\.(yar|yara|rule)$'
 YARA_FIND=( \( -name '*.yar' -o -name '*.yara' -o -name '*.rule' \) )
@@ -165,7 +165,7 @@ on_exit() {
     exit "$rc"
 }
 trap on_exit EXIT
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/prx-sd-sync.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/sd-sync.XXXXXX")"
 
 # ─── Helpers ─────────────────────────────────────────
 R='\033[1;31m' G='\033[1;32m' B='\033[1;34m' C='\033[1;36m' Y='\033[1;33m' N='\033[0m'
@@ -197,7 +197,7 @@ line_count() {
 }
 
 show_stats() {
-    header "PRX-SD Signatures Database Stats"
+    header "Sylvode SD Signatures Database Stats"
 
     local sha_count md5_count yara_files yara_rules ioc_ips ioc_domains ioc_urls
 
@@ -314,9 +314,9 @@ sync_hashes() {
 
     # --- Built-in ---
     local builtin="$SCRIPT_DIR/hashes/sha256/builtin.txt"
-    local prx_hashes="/opt/worker/task/prx-sd/signatures-db/hashes/sha256_blocklist.txt"
-    if [[ -f "$prx_hashes" ]]; then
-        cp "$prx_hashes" "$builtin"
+    local sd_hashes="${SD_REPO_DIR:-/opt/worker/task/sd}/signatures-db/hashes/sha256_blocklist.txt"
+    if [[ -f "$sd_hashes" ]]; then
+        cp "$sd_hashes" "$builtin"
         ok "Built-in: $(grep -cv '^#\|^$' "$builtin" || true) hashes"
     fi
 }
@@ -517,14 +517,14 @@ sync_yara() {
     header "Syncing YARA Rules"
 
     # --- Built-in rules ---
-    local prx_yara="/opt/worker/task/prx-sd/signatures-db/yara"
-    if [[ -d "$prx_yara" ]]; then
-        log "Copying built-in PRX-SD rules..."
-        cp "$prx_yara"/malware/linux_*.yar "$SCRIPT_DIR/yara/builtin/linux/" 2>/dev/null || true
-        cp "$prx_yara"/malware/macos_*.yar "$SCRIPT_DIR/yara/builtin/macos/" 2>/dev/null || true
-        cp "$prx_yara"/malware/trojan.yar "$prx_yara"/malware/backdoor.yar "$prx_yara"/malware/ransomware.yar "$prx_yara"/malware/worm.yar "$SCRIPT_DIR/yara/builtin/windows/" 2>/dev/null || true
-        cp "$prx_yara"/malware/cross_platform.yar "$SCRIPT_DIR/yara/builtin/cross-platform/" 2>/dev/null || true
-        cp "$prx_yara"/packer/*.yar "$prx_yara"/pua/*.yar "$prx_yara"/test/*.yar "$SCRIPT_DIR/yara/builtin/" 2>/dev/null || true
+    local sd_yara="${SD_REPO_DIR:-/opt/worker/task/sd}/signatures-db/yara"
+    if [[ -d "$sd_yara" ]]; then
+        log "Copying built-in Sylvode SD rules..."
+        cp "$sd_yara"/malware/linux_*.yar "$SCRIPT_DIR/yara/builtin/linux/" 2>/dev/null || true
+        cp "$sd_yara"/malware/macos_*.yar "$SCRIPT_DIR/yara/builtin/macos/" 2>/dev/null || true
+        cp "$sd_yara"/malware/trojan.yar "$sd_yara"/malware/backdoor.yar "$sd_yara"/malware/ransomware.yar "$sd_yara"/malware/worm.yar "$SCRIPT_DIR/yara/builtin/windows/" 2>/dev/null || true
+        cp "$sd_yara"/malware/cross_platform.yar "$SCRIPT_DIR/yara/builtin/cross-platform/" 2>/dev/null || true
+        cp "$sd_yara"/packer/*.yar "$sd_yara"/pua/*.yar "$sd_yara"/test/*.yar "$SCRIPT_DIR/yara/builtin/" 2>/dev/null || true
         local c; c=$(find "$SCRIPT_DIR/yara/builtin" "${YARA_FIND[@]}" | wc -l)
         ok "Built-in: $c rule files"
     fi
@@ -665,7 +665,7 @@ sync_ioc() {
 #  MAIN
 # ═══════════════════════════════════════════════════════
 
-header "PRX-SD Signatures Sync — $DATE_SHORT"
+header "Sylvode SD Signatures Sync — $DATE_SHORT"
 
 if want hashes; then sync_hashes; fi
 if want yara;   then sync_yara; fi

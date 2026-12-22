@@ -2,7 +2,7 @@ rule Linux_Trojan_Meterpreter
 {
     meta:
         description = "Detects Metasploit Meterpreter reverse shell payload on Linux"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -40,7 +40,7 @@ rule Linux_Trojan_Cobalt_Strike_Beacon
 {
     meta:
         description = "Detects Cobalt Strike beacon implant on Linux systems"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -79,7 +79,7 @@ rule Linux_Trojan_BPFDoor
 {
     meta:
         description = "Detects BPFDoor backdoor - uses BPF packet filters to hide C2, attributed to state-sponsored actors"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -118,7 +118,7 @@ rule Linux_Trojan_Symbiote
 {
     meta:
         description = "Detects Symbiote malware - LD_PRELOAD-based rootkit/trojan that hooks libc functions"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -158,7 +158,7 @@ rule Linux_Trojan_RotaJakiro
 {
     meta:
         description = "Detects RotaJakiro backdoor - double-headed dragon with rotating encryption and C2"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -197,7 +197,7 @@ rule Linux_Trojan_Doki
 {
     meta:
         description = "Detects Doki trojan - Docker container escape backdoor using dogecoin blockchain for C2"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "linux"
@@ -237,7 +237,7 @@ rule Linux_Trojan_Kinsing
 {
     meta:
         description = "Detects Kinsing cryptominer trojan - exploits misconfigured Docker/Redis/WebLogic"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "high"
         platform = "linux"

@@ -2,7 +2,7 @@ rule XPlat_Cobalt_Strike_Payload
 {
     meta:
         description = "Detects Cobalt Strike shellcode and stager patterns across platforms"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "any"
@@ -41,7 +41,7 @@ rule XPlat_Metasploit_Shellcode
 {
     meta:
         description = "Detects Metasploit framework shellcode patterns for multiple architectures"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "any"
@@ -75,7 +75,7 @@ rule XPlat_Webshell_Generic
 {
     meta:
         description = "Detects generic webshells - PHP, JSP, and ASP variants"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "any"
@@ -118,7 +118,7 @@ rule XPlat_Base64_Payload
 {
     meta:
         description = "Detects heavily base64-encoded payload with execution - common obfuscation technique"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "high"
         platform = "any"
@@ -156,7 +156,7 @@ rule XPlat_Credential_Harvester
 {
     meta:
         description = "Detects credential harvesting targeting Linux and macOS credential stores"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "any"
@@ -202,7 +202,7 @@ rule XPlat_Data_Exfiltration
 {
     meta:
         description = "Detects data exfiltration patterns via HTTP, DNS, or raw sockets"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "high"
         platform = "any"
@@ -248,7 +248,7 @@ rule XPlat_Container_Escape
 {
     meta:
         description = "Detects container escape attempts from Docker, Kubernetes, and other runtimes"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-17"
         severity = "critical"
         platform = "any"

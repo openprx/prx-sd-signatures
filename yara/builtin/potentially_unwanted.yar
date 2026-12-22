@@ -2,7 +2,7 @@ rule PUA_Cryptocurrency_Miner
 {
     meta:
         description = "Detects cryptocurrency mining software"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "medium"
 
@@ -31,7 +31,7 @@ rule PUA_HackTool_Mimikatz
 {
     meta:
         description = "Detects Mimikatz credential dumping tool"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "high"
 
@@ -56,7 +56,7 @@ rule PUA_Remote_Admin_Tool
 {
     meta:
         description = "Detects potentially unwanted remote administration tools"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "low"
 
@@ -79,7 +79,7 @@ rule PUA_Adware_Generic
 {
     meta:
         description = "Detects generic adware patterns"
-        author = "prx-sd"
+        author = "sylvode-sd"
         date = "2026-03-16"
         severity = "low"
 

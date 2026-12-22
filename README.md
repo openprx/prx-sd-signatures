@@ -1,6 +1,6 @@
-# PRX-SD Signatures
+# Sylvode SD Signatures
 
-Open-source threat intelligence database for [PRX-SD](https://github.com/openprx/prx-sd) antivirus engine.
+Open-source threat intelligence database for [Sylvode SD](https://github.com/sylvode/sd) antivirus engine.
 
 This repository aggregates malware signatures, YARA detection rules, and IOC blocklists from multiple free and open-source threat intelligence feeds. It is updated automatically every 6 hours via GitHub Actions.
 
@@ -8,27 +8,27 @@ This repository aggregates malware signatures, YARA detection rules, and IOC blo
 
 ```bash
 # Clone the repository
-git clone https://github.com/openprx/prx-sd-signatures.git
+git clone https://github.com/sylvode/sd-signatures.git
 
 # Sync all sources (downloads latest signatures)
-cd prx-sd-signatures
+cd sd-signatures
 ./sync.sh
 
-# Use with PRX-SD engine
-sd import prx-sd-signatures/hashes/sha256/malwarebazaar.txt
+# Use with Sylvode SD engine
+sd import sd-signatures/hashes/sha256/malwarebazaar.txt
 sd scan /path/to/file
 ```
 
 ## Directory Structure
 
 ```
-prx-sd-signatures/
+sd-signatures/
 ├── hashes/              # Hash-based signatures
 │   ├── sha256/          #   SHA-256 blocklists (one per source)
 │   └── md5/             #   MD5 blocklists (ThreatFox; VirusShare when enabled)
 │
 ├── yara/                # YARA detection rules (38,800+ rules)
-│   ├── builtin/         #   PRX-SD curated rules (MIT licensed)
+│   ├── builtin/         #   Sylvode SD curated rules (MIT licensed)
 │   ├── signature-base/  #   Neo23x0 APT/crime rules
 │   ├── yara-rules/      #   Community rules
 │   ├── reversinglabs/   #   Commercial-grade open-source rules
@@ -70,7 +70,7 @@ this data in a commercial product or service.
 
 | Source | Rules | License | Status |
 |--------|-------|---------|--------|
-| PRX-SD Built-in | 64 | MIT | Active |
+| Sylvode SD Built-in | 64 | MIT | Active |
 | Icewater | 16,432 | RIL 3-Clause (non-standard) | Archived |
 | Neo23x0/signature-base | ~500 | Detection Rule License 1.1 | Active |
 | Yara-Rules/rules | ~300 | GPL-2.0 | Active |
@@ -167,13 +167,13 @@ job ends red when any feed failed. `ci/sync-step.sh` holds the step logic.
 
 Manual trigger: **Actions** tab > **Sync Signatures** > **Run workflow**.
 
-## Using with PRX-SD
+## Using with Sylvode SD
 
 ### Import hash signatures
 
 ```bash
-sd import prx-sd-signatures/hashes/sha256/malwarebazaar.txt
-sd import prx-sd-signatures/hashes/sha256/builtin.txt
+sd import sd-signatures/hashes/sha256/malwarebazaar.txt
+sd import sd-signatures/hashes/sha256/builtin.txt
 ```
 
 ### Import ClamAV databases
@@ -187,7 +187,7 @@ sd import-clamav /path/to/main.cvd /path/to/daily.cvd
 ### Use as data directory
 
 ```bash
-sd --data-dir ./prx-sd-signatures scan /path/to/file
+sd --data-dir ./sd-signatures scan /path/to/file
 ```
 
 ### Update via sd CLI
@@ -200,7 +200,7 @@ sd update
 
 ### YARA Rules
 
-1. Place new rules in `yara/builtin/` (for PRX-SD curated rules)
+1. Place new rules in `yara/builtin/` (for Sylvode SD curated rules)
 2. Follow standard YARA rule format
 3. Include metadata: `author`, `description`, `date`, `reference`
 4. Test with `yara` or `yr` CLI before submitting
@@ -215,9 +215,9 @@ sd update
 
 Each source retains its original license. [SOURCES.md](SOURCES.md) lists every source with its licence or terms, what they allow for redistribution and commercial use, the attribution they require, how to withdraw the source, and the questions that are still open.
 
-PRX-SD built-in rules (`yara/builtin/`) are licensed under MIT.
+Sylvode SD built-in rules (`yara/builtin/`) are licensed under MIT.
 
 ## Links
 
-- [PRX-SD Engine](https://github.com/openprx/prx-sd) — The antivirus engine
+- [Sylvode SD Engine](https://github.com/sylvode/sd) — The antivirus engine
 - [Sylvode](https://sylvode.org) — Project homepage
